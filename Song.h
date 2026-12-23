@@ -34,7 +34,7 @@ struct Clip {
 	bool		fadeIn;
 	bool		fadeOut;
 	// Decimal Ardour region id. Empty means the clip is only a picture
-	// (painted, or a file dropped on the arrange) and has no playlist region.
+	// (the paint tool) and has no playlist region.
 	BString		regionId;
 
 	Clip()
@@ -146,6 +146,8 @@ struct PoolItem {
 	BString		name;
 	int			folder;
 	bool		audio;
+	// Full path of an imported file. A browser drop places this path.
+	BString		path;
 
 	PoolItem()
 		: folder(kFolderMedia), audio(true) {}
@@ -420,6 +422,7 @@ public:
 	virtual bool		CanRedo() const = 0;
 	virtual void		CommitEdit() = 0;
 	virtual void		Cut() = 0;
+	virtual void		CombineClip(int index) = 0;
 };
 
 rgb_color	ui_rgb(uint8 r, uint8 g, uint8 b);
