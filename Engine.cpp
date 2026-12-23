@@ -1,0 +1,2821 @@
+#include "Engine.h"
+#include "FaderScale.h"
+#include "PluginHost.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <glib.h>
+#include <glibmm.h>
+#include <limits.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include "pbd/error.h"
+#include "pbd/event_loop.h"
+#include "pbd/failed_constructor.h"
+#include "pbd/receiver.h"
+
+#include "ardour/ardour.h"
+#include "ardour/audio_backend.h"
+#include "ardour/audioengine.h"
+#include "ardour/audioregion.h"
+#include "ardour/audiosource.h"
+#include "ardour/dB.h"
+#include "ardour/file_source.h"
+#include "ardour/filename_extensions.h"
+#include "ardour/gain_control.h"
+#include "ardour/io.h"
+#include "ardour/location.h"
+#include "ardour/audio_buffer.h"
+#include "ardour/buffer_set.h"
+#include "ardour/meter.h"
+#include "ardour/monitor_control.h"
+#include "ardour/mute_control.h"
+#include "ardour/playlist.h"
+#include "ardour/port.h"
+#include "ardour/processor.h"
+#include "ardour/region.h"
+#include "ardour/region_factory.h"
+#include "ardour/route.h"
+#include "ardour/session.h"
+#include "ardour/session_event.h"
+#include "ardour/solo_control.h"
+#include "ardour/track.h"
+#include "ardour/vst_types.h"
+
+#include "pbd/controllable.h"
+#include "pbd/id.h"
+#include "pbd/xml++.h"
+
+#include "temporal/tempo.h"
+
+#include "Song.h"
+
+// libardour references these. They stay empty so no plugin editor is opened.
+int vstfx_init(void*) { return 0; }
+void vstfx_exit() {}
+void vstfx_destroy_editor(VSTState*) {}
+
+namespace {
+
+const char* kConfigHome = "/data/sandboxes/ardour/ui-home/.config";
+const char* kCacheHome = "/data/sandboxes/ardour/ui-home/.cache";
+const char* kDataHome = "/data/sandboxes/ardour/ui-home/.local/share";
+const char* kTmp = "/data/sandboxes/ardour/tmp";
+const char* kDll = "/data/sandboxes/ardour/prefix/lib/ardour9";
+const char* kData = "/data/sandboxes/ardour/prefix/share/ardour9";
+const char* kConfig = "/data/sandboxes/ardour/prefix/etc/ardour9";
+const char* kLocale = "/data/sandboxes/ardour/prefix/share/locale";
+const char* kRealSession = "/data/sandboxes/ardour/home/test";
+const char* kLiveSession = "/data/sandboxes/ardour/home/live";
+
+enum {
+	kIdle = 0,
+	kStarting = 1,
+	kReady = 2,
+	kDown = 3
+};
+
+EngineCrashFn gCrash = NULL;
+std::atomic<int> gCrashOnce(0);
+
+class LogReceiver : public Receiver {
+protected:
+	void receive(Transmitter::Channel channel, const char* text)
+	{
+		const char* prefix = NULL;
+		switch (channel) {
+			case Transmitter::Debug:
+			case Transmitter::Info:
+				return;
+			case Transmitter::Warning:
+				prefix = "engine warning: ";
+				break;
+			case Transmitter::Error:
+				prefix = "engine error: ";
+				break;
+			case Transmitter::Fatal:
+				prefix = "engine fatal: ";
+				break;
+			case Transmitter::Throw:
+				prefix = "engine throw: ";
+				break;
+		}
+		if (channel == Transmitter::Fatal) {
+			// deliver() sigsuspends after this returns, which left the
+			// window thread parked and the window on screen.
+			fprintf(stderr, "engine fatal: %s\n", text != NULL ? text : "");
+			fflush(stderr);
+			if (gCrash != NULL && gCrashOnce.fetch_add(1) == 0)
+				gCrash(text != NULL ? text : "");
+			fflush(stderr);
+			_exit(1);
+		}
+		if (prefix != NULL && text != NULL)
+			fprintf(stderr, "%s%s\n", prefix, text);
+	}
+};
+
+class UiLoop : public sigc::trackable, public PBD::EventLoop {
+public:
+	UiLoop()
+		:
+		PBD::EventLoop("ardour-ui")
+	{
+		fThread = g_thread_self();
+	}
+
+	bool call_slot(InvalidationRecord*, const std::function<void()>& slot)
+	{
+		if (g_thread_self() == fThread && slot)
+			slot();
+		return true;
+	}
+
+	PBD::RWLock& slot_invalidation_rwlock() { return fLock; }
+
+private:
+	GThread* fThread;
+	PBD::RWLock fLock;
+};
+
+LogReceiver gLog;
+UiLoop* gLoop = NULL;
+ARDOUR::Session* gSession = NULL;
+bool gInited = false;
+bool gListening = false;
+std::mutex gMu;
+std::atomic<int> gPhase(kIdle);
+std::string gStatus = "Engine is not connected.";
+std::string gDetail = "Ardour UI prototype. The engine is not connected.";
+std::string gBackend = "Dummy";
+std::vector<EngineTrack> gTracks;
+std::vector<EngineRegion> gRegions;
+double gBpm = 120;
+int gRate = 48000;
+
+void
+copy_text(char* dest, size_t size, const std::string& text)
+{
+	if (dest == NULL || size == 0)
+		return;
+	snprintf(dest, size, "%s", text.c_str());
+}
+
+double
+beats_at_sample(ARDOUR::samplepos_t sample)
+{
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map)
+		return 0;
+	Temporal::Beats beats = map->quarters_at_sample(sample);
+	return Temporal::DoubleableBeats(beats).to_double();
+}
+
+double
+samples_to_beats(double samples)
+{
+	if (gRate < 1 || gBpm < 1)
+		return 0;
+	return samples * gBpm / (60.0 * (double)gRate);
+}
+
+void
+collect_arrangement(ARDOUR::Session* session, int rate)
+{
+	gTracks.clear();
+	gRegions.clear();
+	gRate = rate > 0 ? rate : 48000;
+	double b0 = beats_at_sample(0);
+	double b1 = beats_at_sample((ARDOUR::samplepos_t)gRate);
+	gBpm = (b1 - b0) * 60.0;
+	if (gBpm < 1.0 || gBpm > 999.0)
+		gBpm = 120.0;
+
+	if (session == NULL)
+		return;
+
+	struct Ordered {
+		int order;
+		std::shared_ptr<ARDOUR::Route> route;
+	};
+	std::vector<Ordered> ordered;
+	std::shared_ptr<ARDOUR::RouteList const> list = session->get_routes();
+	if (list) {
+		for (auto const& route : *list) {
+			if (!route)
+				continue;
+			if (route->is_master() || route->is_auditioner() || route->is_monitor())
+				continue;
+			if (std::dynamic_pointer_cast<ARDOUR::Track>(route) == NULL)
+				continue;
+			Ordered item;
+			item.order = (int)route->presentation_info().order();
+			item.route = route;
+			ordered.push_back(item);
+		}
+	}
+	std::sort(ordered.begin(), ordered.end(),
+		[](const Ordered& a, const Ordered& b) { return a.order < b.order; });
+
+	for (size_t t = 0; t < ordered.size(); t++) {
+		std::shared_ptr<ARDOUR::Route> route = ordered[t].route;
+		std::shared_ptr<ARDOUR::Track> track
+			= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+		EngineTrack info;
+		memset(&info, 0, sizeof(info));
+		copy_text(info.name, sizeof(info.name), route->name());
+		info.midi = track->data_type() != ARDOUR::DataType::AUDIO;
+		int channels = (int)route->n_outputs().n_audio();
+		if (channels < 1)
+			channels = 1;
+		if (channels > 2)
+			channels = 2;
+		if (info.midi)
+			channels = 0;
+		info.channels = channels;
+		int trackIndex = (int)gTracks.size();
+		gTracks.push_back(info);
+
+		if (info.midi)
+			continue;
+		std::shared_ptr<ARDOUR::Playlist> playlist = track->playlist();
+		if (!playlist)
+			continue;
+		std::shared_ptr<ARDOUR::RegionList> regions = playlist->region_list();
+		if (!regions)
+			continue;
+		bool partial = false;
+		for (auto const& region : *regions) {
+			if (region && !region->whole_file() && region->length().samples() > 0)
+				partial = true;
+		}
+		for (auto const& region : *regions) {
+			if (!region || region->length().samples() <= 0)
+				continue;
+			if (partial && region->whole_file())
+				continue;
+			EngineRegion out;
+			memset(&out, 0, sizeof(out));
+			out.track = trackIndex;
+			copy_text(out.name, sizeof(out.name), region->name());
+			ARDOUR::samplepos_t position = region->position().samples();
+			ARDOUR::samplecnt_t length = region->length().samples();
+			ARDOUR::samplepos_t offset = region->start().samples();
+			out.start_beats = samples_to_beats((double)position);
+			out.length_beats = samples_to_beats((double)length);
+			out.offset_beats = samples_to_beats((double)offset);
+			if (out.length_beats < 0.01)
+				out.length_beats = 0.01;
+
+			ARDOUR::samplecnt_t sourceLength = offset + length;
+			const ARDOUR::SourceList& sources = region->sources();
+			int n = (int)sources.size();
+			if (n < 1)
+				n = channels;
+			if (n > 2)
+				n = 2;
+			out.channels = n > 0 ? n : 1;
+			for (int c = 0; c < out.channels && c < 2; c++) {
+				if ((size_t)c >= sources.size() || !sources[(size_t)c])
+					continue;
+				std::shared_ptr<ARDOUR::AudioSource> audio
+					= std::dynamic_pointer_cast<ARDOUR::AudioSource>(sources[(size_t)c]);
+				if (audio && audio->readable_length_samples() > sourceLength)
+					sourceLength = audio->readable_length_samples();
+				std::shared_ptr<ARDOUR::FileSource> file
+					= std::dynamic_pointer_cast<ARDOUR::FileSource>(sources[(size_t)c]);
+				if (file)
+					copy_text(out.path[c], sizeof(out.path[c]), file->path());
+			}
+			out.source_beats = samples_to_beats((double)sourceLength);
+			if (out.source_beats < out.offset_beats + out.length_beats)
+				out.source_beats = out.offset_beats + out.length_beats;
+			copy_text(out.id, sizeof(out.id), region->id().to_s());
+			out.muted = region->muted() ? 1 : 0;
+			out.scale = 1.f;
+			std::shared_ptr<ARDOUR::AudioRegion> audio
+				= std::dynamic_pointer_cast<ARDOUR::AudioRegion>(region);
+			if (audio) {
+				out.scale = audio->scale_amplitude();
+				out.fade_in = audio->fade_in_active() ? 1 : 0;
+				out.fade_out = audio->fade_out_active() ? 1 : 0;
+			}
+			gRegions.push_back(out);
+			fprintf(stderr,
+				"engine: region %s track %d ch %d start %.2f len %.2f off %.2f src %.2f scale %.3f fade %d/%d\n",
+				out.name, out.track, out.channels, out.start_beats,
+				out.length_beats, out.offset_beats, out.source_beats,
+				out.scale, out.fade_in, out.fade_out);
+		}
+	}
+	fprintf(stderr, "engine: arrangement %d tracks %d regions bpm %.2f\n",
+		(int)gTracks.size(), (int)gRegions.size(), gBpm);
+}
+
+void
+ensure_pool()
+{
+	if (!ARDOUR::SessionEvent::has_per_thread_pool())
+		ARDOUR::SessionEvent::create_per_thread_pool("ardour-ui", 512);
+}
+
+void
+mkdir_one(const char* path)
+{
+	if (path == NULL || path[0] == '\0')
+		return;
+	if (g_mkdir_with_parents(path, 0755) != 0)
+		fprintf(stderr, "engine: cannot create %s\n", path);
+}
+
+bool
+directory_is_readonly(const char* path)
+{
+	struct statvfs st;
+	if (statvfs(path, &st) != 0)
+		return false;
+	return (st.f_flag & ST_RDONLY) != 0;
+}
+
+void
+publish_failure(const std::string& text)
+{
+	gStatus = text;
+	gDetail = text;
+	gPhase.store(kIdle);
+	fprintf(stderr, "engine: failed %s\n", text.c_str());
+}
+
+void
+stop_engine()
+{
+	ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::instance();
+	if (engine != NULL && engine->running())
+		engine->stop();
+}
+
+void
+log_master(ARDOUR::Session* session)
+{
+	if (session == NULL) {
+		fprintf(stderr, "engine: no session\n");
+		return;
+	}
+	std::shared_ptr<ARDOUR::Route> master = session->master_out();
+	if (!master) {
+		fprintf(stderr, "engine: no master bus\n");
+		return;
+	}
+	const char* sides[2] = { "in", "out" };
+	std::shared_ptr<ARDOUR::IO> io[2] = { master->input(), master->output() };
+	for (int side = 0; side < 2; side++) {
+		if (!io[side])
+			continue;
+		uint32_t n = io[side]->n_ports().n_audio();
+		for (uint32_t i = 0; i < n; i++) {
+			std::shared_ptr<ARDOUR::Port> port = io[side]->nth(i);
+			if (!port)
+				continue;
+			std::vector<std::string> connected;
+			port->get_connections(connected);
+			fprintf(stderr, "engine: master %s %s ->", sides[side],
+				port->name().c_str());
+			if (connected.empty())
+				fprintf(stderr, " (none)");
+			for (size_t c = 0; c < connected.size(); c++)
+				fprintf(stderr, " %s", connected[c].c_str());
+			fprintf(stderr, "\n");
+		}
+	}
+}
+
+// ALSA "default" is the PipeWire plugin. ARDOUR_ALSA_DEVICE skips the hw
+// card scan. PIPEWIRE_RUNTIME_DIR is the root socket; this process's
+// XDG_RUNTIME_DIR has none. Debug 512 forces two channels. Never hw:1,11.
+bool
+start_alsa(ARDOUR::AudioEngine* engine, float rate)
+{
+	setenv("PIPEWIRE_RUNTIME_DIR", "/run/user/0", 1);
+	setenv("ARDOUR_ALSA_DEVICE", "default", 1);
+	setenv("ARDOUR_ALSA_DEBUG", "512", 1);
+
+	std::shared_ptr<ARDOUR::AudioBackend> backend
+		= engine->set_backend("ALSA", "ardour-ui", "");
+	if (!backend) {
+		fprintf(stderr, "engine: ALSA backend was not created\n");
+		return false;
+	}
+	const std::string none = ARDOUR::AudioBackend::get_standard_device_name(
+		ARDOUR::AudioBackend::DeviceNone);
+	if (backend->set_input_device_name(none) != 0) {
+		fprintf(stderr, "engine: ALSA input device was rejected\n");
+		return false;
+	}
+	if (backend->set_output_device_name("default") != 0) {
+		fprintf(stderr, "engine: ALSA output device was rejected\n");
+		return false;
+	}
+	if (backend->set_midi_option(none) != 0) {
+		fprintf(stderr, "engine: ALSA MIDI option was rejected\n");
+		return false;
+	}
+	if (engine->set_sample_rate(rate) != 0) {
+		fprintf(stderr, "engine: ALSA sample rate was rejected\n");
+		return false;
+	}
+	if (engine->set_buffer_size(256) != 0)
+		fprintf(stderr, "engine: ALSA kept its default buffer size\n");
+	if (engine->current_backend_name() != "ALSA") {
+		fprintf(stderr, "engine: backend is %s, wanted ALSA\n",
+			engine->current_backend_name().c_str());
+		return false;
+	}
+	if (engine->start() != 0) {
+		fprintf(stderr, "engine: ALSA did not start: %s\n",
+			engine->get_last_backend_error().c_str());
+		return false;
+	}
+	fprintf(stderr, "engine: ALSA default started\n");
+	return true;
+}
+
+bool
+start_dummy(ARDOUR::AudioEngine* engine, float rate)
+{
+	unsetenv("ARDOUR_ALSA_DEVICE");
+	unsetenv("ARDOUR_ALSA_DEBUG");
+	stop_engine();
+	if (!engine->set_backend("None (Dummy)", "ardour-ui", "")) {
+		publish_failure("Dummy backend was not created.");
+		return false;
+	}
+	if (engine->set_sample_rate(rate) != 0) {
+		publish_failure("Cannot set the Dummy sample rate.");
+		return false;
+	}
+	if (engine->set_buffer_size(256) != 0)
+		fprintf(stderr, "engine: Dummy kept its default buffer size\n");
+	if (engine->current_backend_name() != "Dummy") {
+		publish_failure("Refusing backend " + engine->current_backend_name() + ".");
+		return false;
+	}
+	if (engine->start() != 0) {
+		publish_failure("Dummy engine did not start.");
+		stop_engine();
+		return false;
+	}
+	gBackend = "Dummy";
+	fprintf(stderr, "engine: Dummy started\n");
+	return true;
+}
+
+void
+strip_slashes(char* path)
+{
+	if (path == NULL)
+		return;
+	size_t n = strlen(path);
+	while (n > 1 && path[n - 1] == '/')
+		path[--n] = '\0';
+}
+
+// realpath so a symlink or ".." cannot sneak into the golden tree.
+// A path that does not exist yet is the resolved parent plus the leaf.
+bool
+resolve_path(const char* in, char* out, size_t outSize)
+{
+	if (in == NULL || in[0] == '\0' || out == NULL || outSize < 2)
+		return false;
+	char raw[PATH_MAX];
+	snprintf(raw, sizeof(raw), "%s", in);
+	strip_slashes(raw);
+	char resolved[PATH_MAX];
+	if (realpath(raw, resolved) != NULL) {
+		snprintf(out, outSize, "%s", resolved);
+		return true;
+	}
+	char parent[PATH_MAX];
+	snprintf(parent, sizeof(parent), "%s", raw);
+	char* slash = strrchr(parent, '/');
+	if (slash == NULL || slash == parent)
+		return false;
+	*slash = '\0';
+	const char* base = slash + 1;
+	if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+		return false;
+	if (realpath(parent, resolved) == NULL)
+		return false;
+	int wrote = snprintf(out, outSize, "%s/%s", resolved, base);
+	return wrote > 0 && (size_t)wrote < outSize;
+}
+
+bool
+same_path(const char* a, const char* b)
+{
+	char left[PATH_MAX];
+	char right[PATH_MAX];
+	if (resolve_path(a, left, sizeof(left)) && resolve_path(b, right, sizeof(right)))
+		return strcmp(left, right) == 0;
+	return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
+bool
+path_under(const char* path, const char* root)
+{
+	char left[PATH_MAX];
+	char right[PATH_MAX];
+	if (!resolve_path(path, left, sizeof(left)))
+		return false;
+	if (!resolve_path(root, right, sizeof(right)))
+		return false;
+	size_t n = strlen(right);
+	if (strcmp(left, right) == 0)
+		return true;
+	return n > 0 && strncmp(left, right, n) == 0 && left[n] == '/';
+}
+
+bool
+session_word(const char* name)
+{
+	if (name == NULL || name[0] == '\0')
+		return false;
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+		return false;
+	if (strchr(name, '/') != NULL || strchr(name, ':') != NULL)
+		return false;
+	return ARDOUR::Session::session_name_is_legal(name).empty();
+}
+
+bool
+child_dir(const char* parent, const char* name, char* out, size_t outSize)
+{
+	char base[PATH_MAX];
+	if (!session_word(name) || !resolve_path(parent, base, sizeof(base)))
+		return false;
+	int wrote = snprintf(out, outSize, "%s/%s", base, name);
+	return wrote > 0 && (size_t)wrote < outSize;
+}
+
+} // namespace
+
+void
+engine_set_crash_handler(EngineCrashFn fn)
+{
+	gCrash = fn;
+}
+
+void
+engine_prepare()
+{
+	setenv("XDG_CONFIG_HOME", kConfigHome, 1);
+	setenv("XDG_CACHE_HOME", kCacheHome, 1);
+	setenv("XDG_DATA_HOME", kDataHome, 1);
+	setenv("TMPDIR", kTmp, 1);
+	setenv("ARDOUR_DLL_PATH", kDll, 1);
+	setenv("ARDOUR_DATA_PATH", kData, 1);
+	setenv("ARDOUR_CONFIG_PATH", kConfig, 1);
+	setenv("VAMP_PATH", "/data/sandboxes/ardour/prefix/lib/ardour9/vamp", 1);
+	setenv("LD_LIBRARY_PATH",
+		"/data/sandboxes/ardour/prefix/lib/ardour9:"
+		"/data/sandboxes/ardour/prefix/lib", 1);
+	unsetenv("ARDOUR_ALSA_DEVICE");
+	unsetenv("ARDOUR_ALSA_DEBUG");
+	mkdir_one(kConfigHome);
+	mkdir_one(kCacheHome);
+	mkdir_one(kDataHome);
+	mkdir_one(kTmp);
+}
+
+bool
+engine_start(const char* session_dir, const char* snapshot)
+{
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() == kReady)
+		return true;
+
+	engine_prepare();
+	gPhase.store(kStarting);
+	gStatus = "Starting audio engine.";
+	fprintf(stderr, "engine: starting\n");
+
+	if (session_dir == NULL || snapshot == NULL || session_dir[0] == '\0') {
+		publish_failure("Engine needs a session directory.");
+		return false;
+	}
+	// home/test is the untouched original, including anything inside it.
+	// The app opens home/live.
+	if (strcmp(session_dir, kRealSession) == 0
+		|| path_under(session_dir, kRealSession)) {
+		publish_failure("Refusing to load the original test session.");
+		return false;
+	}
+
+	if (!gListening) {
+		gLog.listen_to(PBD::warning);
+		gLog.listen_to(PBD::error);
+		gLog.listen_to(PBD::fatal);
+		gListening = true;
+	}
+
+	try {
+		if (!gInited) {
+			if (!ARDOUR::init(false, kLocale, false)) {
+				publish_failure("ARDOUR::init failed.");
+				return false;
+			}
+			gInited = true;
+			gLoop = new UiLoop();
+			PBD::EventLoop::set_event_loop_for_thread(gLoop);
+		}
+		ensure_pool();
+
+		ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::create();
+		if (engine == NULL) {
+			publish_failure("AudioEngine::create failed.");
+			return false;
+		}
+
+		std::string xml = Glib::build_filename(session_dir,
+			std::string(snapshot) + ARDOUR::statefile_suffix);
+		float rate = 0;
+		ARDOUR::SampleFormat format;
+		std::string version;
+		if (ARDOUR::Session::get_info_from_path(xml, rate, format, version) != 0
+			|| rate < 1.f) {
+			publish_failure("Cannot read the session sample rate.");
+			return false;
+		}
+		gBackend = "Dummy";
+		if (start_alsa(engine, rate))
+			gBackend = "HDMI";
+		else if (!start_dummy(engine, rate))
+			return false;
+
+		ARDOUR::Session* session = new ARDOUR::Session(*engine, session_dir, snapshot);
+		engine->set_session(session);
+		gSession = session;
+		fprintf(stderr, "engine: session writable %d mount %d\n",
+			session->writable() ? 1 : 0,
+			directory_is_readonly(session_dir) ? 1 : 0);
+
+		std::string routes;
+		int count = 0;
+		std::shared_ptr<ARDOUR::RouteList const> list = session->get_routes();
+		if (list) {
+			for (auto const& route : *list) {
+				if (!route)
+					continue;
+				if (count > 0)
+					routes += ", ";
+				routes += route->name();
+				count++;
+			}
+		}
+
+		char line[640];
+		if (gBackend == "HDMI") {
+			snprintf(line, sizeof(line),
+				"Connected to libardour.\n"
+				"Backend: ALSA default (PipeWire, HDMI)\n"
+				"Session: %s (%s)\n"
+				"Folder: %s\n"
+				"Sample rate: %.0f\n"
+				"Routes: %s\n"
+				"Tracks sum through Master to system playback.",
+				snapshot, session->writable() ? "writable" : "read-only",
+				session_dir, rate, routes.c_str());
+		} else {
+			snprintf(line, sizeof(line),
+				"Connected to libardour.\n"
+				"Backend: None (Dummy)\n"
+				"Session: %s (%s)\n"
+				"Folder: %s\n"
+				"Sample rate: %.0f\n"
+				"Routes: %s\n"
+				"The sound card is not opened.",
+				snapshot, session->writable() ? "writable" : "read-only",
+				session_dir, rate, routes.c_str());
+		}
+		gDetail = line;
+		snprintf(line, sizeof(line),
+			"%s ready, %s, %.0f Hz, %d routes, playhead %lld",
+			gBackend.c_str(), snapshot, rate, count,
+			(long long)session->transport_sample());
+		gStatus = line;
+		collect_arrangement(session, (int)rate);
+		log_master(session);
+		gPhase.store(kReady);
+		fprintf(stderr, "engine: ready %s\n", gStatus.c_str());
+		fprintf(stderr, "engine: routes %s\n", routes.c_str());
+		return true;
+	} catch (failed_constructor& err) {
+		stop_engine();
+		publish_failure(std::string("failed_constructor: ") + err.what());
+	} catch (ARDOUR::SessionException& err) {
+		stop_engine();
+		publish_failure(std::string("Session: ") + err.what());
+	} catch (std::exception& err) {
+		stop_engine();
+		publish_failure(std::string("exception: ") + err.what());
+	} catch (...) {
+		stop_engine();
+		publish_failure("Unknown exception while starting the engine.");
+	}
+	return false;
+}
+
+void
+engine_shutdown()
+{
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() == kIdle && !gInited)
+		return;
+	gPhase.store(kDown);
+	if (gSession != NULL) {
+		delete gSession;
+		gSession = NULL;
+	}
+	stop_engine();
+	if (gInited) {
+		ARDOUR::cleanup();
+		gInited = false;
+	}
+	gStatus = "Engine is not connected.";
+	gPhase.store(kIdle);
+	fprintf(stderr, "engine: stopped\n");
+}
+
+bool
+engine_ok()
+{
+	return gPhase.load() == kReady && gSession != NULL;
+}
+
+const char*
+engine_status()
+{
+	return gStatus.c_str();
+}
+
+const char*
+engine_detail()
+{
+	return gDetail.c_str();
+}
+
+const char*
+engine_backend()
+{
+	return gBackend.c_str();
+}
+
+void
+engine_roll()
+{
+	if (gPhase.load() != kReady)
+		return;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL || gSession->transport_rolling())
+		return;
+	ensure_pool();
+	gSession->request_transport_speed(1.0, ARDOUR::TRS_UI);
+	gSession->request_roll(ARDOUR::TRS_UI);
+	fprintf(stderr, "engine: roll\n");
+}
+
+void
+engine_stop()
+{
+	if (gPhase.load() != kReady)
+		return;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL || !gSession->transport_rolling())
+		return;
+	ensure_pool();
+	gSession->request_stop(false, false, ARDOUR::TRS_UI);
+	fprintf(stderr, "engine: stop\n");
+}
+
+void
+engine_goto_zero()
+{
+	if (gPhase.load() != kReady)
+		return;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL)
+		return;
+	ensure_pool();
+	gSession->request_locate(0);
+}
+
+void
+engine_locate_beats(double beats)
+{
+	if (gPhase.load() != kReady)
+		return;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL)
+		return;
+	ensure_pool();
+	if (beats <= 0.0) {
+		gSession->request_locate(0);
+		return;
+	}
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map) {
+		gSession->request_locate(0);
+		return;
+	}
+	Temporal::Beats quarters = Temporal::Beats::from_double(beats);
+	gSession->request_locate(map->sample_at(quarters));
+}
+
+void
+engine_goto_end()
+{
+	if (gPhase.load() != kReady)
+		return;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL)
+		return;
+	ensure_pool();
+	gSession->goto_end();
+}
+
+bool
+engine_rolling()
+{
+	if (gPhase.load() != kReady)
+		return false;
+	std::lock_guard<std::mutex> guard(gMu);
+	return gSession != NULL && gSession->transport_rolling();
+}
+
+double
+engine_bpm()
+{
+	return gBpm;
+}
+
+static void
+refresh_bpm()
+{
+	double b0 = beats_at_sample(0);
+	double b1 = beats_at_sample((ARDOUR::samplepos_t)gRate);
+	gBpm = (b1 - b0) * 60.0;
+	if (gBpm < 1.0 || gBpm > 999.0)
+		gBpm = 120.0;
+}
+
+int
+engine_set_timeline(double bpm, int beats_per_bar, int beat_unit)
+{
+	if (!engine_ok())
+		return 0;
+	if (bpm < 20.0)
+		bpm = 20.0;
+	if (bpm > 320.0)
+		bpm = 320.0;
+	if (beats_per_bar < 1)
+		beats_per_bar = 1;
+	if (beats_per_bar > 12)
+		beats_per_bar = 12;
+	if (beat_unit != 2 && beat_unit != 4 && beat_unit != 8 && beat_unit != 16)
+		beat_unit = 4;
+	ensure_pool();
+	Temporal::TempoMap::SharedPtr current = Temporal::TempoMap::read();
+	if (current) {
+		double have = current->tempo_at(Temporal::timepos_t()).note_types_per_minute();
+		Temporal::MeterPoint const& meter = current->meter_at(Temporal::timepos_t());
+		if (fabs(have - bpm) < 0.05
+			&& (int)meter.divisions_per_bar() == beats_per_bar
+			&& (int)meter.note_value() == beat_unit)
+			return 1;
+	}
+	try {
+		Temporal::TempoMap::WritableSharedPtr map = Temporal::TempoMap::write_copy();
+		if (!map)
+			return 0;
+		Temporal::TempoMap::set(map);
+		map->set_tempo(Temporal::Tempo(bpm, 4), Temporal::timepos_t());
+		map->set_meter(Temporal::Meter((int8_t)beats_per_bar, (int8_t)beat_unit),
+			Temporal::timepos_t());
+		Temporal::TempoMap::update(map);
+	} catch (const std::exception& error) {
+		Temporal::TempoMap::abort_update();
+		fprintf(stderr, "engine: tempo failed %s\n", error.what());
+		return 0;
+	} catch (...) {
+		Temporal::TempoMap::abort_update();
+		fprintf(stderr, "engine: tempo failed\n");
+		return 0;
+	}
+	refresh_bpm();
+	fprintf(stderr, "engine: tempo %.2f meter %d/%d\n", gBpm,
+		beats_per_bar, beat_unit);
+	return 2;
+}
+
+bool
+engine_region_beats(const char* id, double* start, double* length,
+	double* offset, double* source)
+{
+	if (id == NULL || id[0] == '\0' || start == NULL || length == NULL
+		|| offset == NULL || source == NULL || !engine_ok())
+		return false;
+	ensure_pool();
+	try {
+		std::shared_ptr<ARDOUR::Region> region
+			= ARDOUR::RegionFactory::region_by_id(PBD::ID(id));
+		if (!region)
+			return false;
+		ARDOUR::samplepos_t position = region->position().samples();
+		ARDOUR::samplecnt_t span = region->length().samples();
+		ARDOUR::samplepos_t skip = region->start().samples();
+		*start = beats_at_sample(position);
+		*length = beats_at_sample(position + span) - *start;
+		if (*length < 0.01)
+			*length = 0.01;
+		*offset = beats_at_sample(skip);
+		ARDOUR::samplecnt_t sourceLength = skip + span;
+		const ARDOUR::SourceList& sources = region->sources();
+		for (size_t c = 0; c < sources.size() && c < 2; c++) {
+			std::shared_ptr<ARDOUR::AudioSource> audio
+				= std::dynamic_pointer_cast<ARDOUR::AudioSource>(sources[c]);
+			if (audio && audio->readable_length_samples() > sourceLength)
+				sourceLength = audio->readable_length_samples();
+		}
+		*source = beats_at_sample(sourceLength);
+		if (*source < *offset + *length)
+			*source = *offset + *length;
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: region beats failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: region beats failed\n");
+		return false;
+	}
+}
+
+bool
+engine_set_loop(int on, double start_beat, double end_beat)
+{
+	if (!engine_ok())
+		return false;
+	if (end_beat <= start_beat + 0.01)
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = NULL;
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL)
+			return false;
+		session = gSession;
+	}
+	if (session->locations() == NULL)
+		return false;
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map)
+		return false;
+	try {
+		ARDOUR::samplepos_t start = map->sample_at(
+			Temporal::Beats::from_double(start_beat < 0 ? 0 : start_beat));
+		ARDOUR::samplepos_t end = map->sample_at(
+			Temporal::Beats::from_double(end_beat));
+		if (end <= start)
+			return false;
+		ARDOUR::Location* location = session->locations()->auto_loop_location();
+		if (location == NULL) {
+			location = new ARDOUR::Location(*session,
+				Temporal::timepos_t(start), Temporal::timepos_t(end),
+				"Loop", ARDOUR::Location::IsAutoLoop);
+			session->locations()->add(location);
+		} else {
+			location->set(Temporal::timepos_t(start), Temporal::timepos_t(end));
+		}
+		session->set_auto_loop_location(location);
+		session->request_play_loop(on != 0, true);
+		fprintf(stderr, "engine: loop %s %.2f %.2f\n",
+			on ? "on" : "off", start_beat, end_beat);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: loop failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: loop failed\n");
+		return false;
+	}
+}
+
+int
+engine_sample_rate()
+{
+	return gRate;
+}
+
+int
+engine_track_count()
+{
+	if (gPhase.load() != kReady)
+		return 0;
+	return (int)gTracks.size();
+}
+
+namespace {
+
+class MwInsert : public ARDOUR::Processor {
+public:
+	MwInsert(ARDOUR::Session& session, const std::string& track,
+		const std::string& plug, void* voice)
+		:
+		ARDOUR::Processor(session, plug,
+			Temporal::TimeDomainProvider(Temporal::AudioTime)),
+		fTrack(track),
+		fPlug(plug),
+		fVoice(voice)
+	{
+	}
+
+	bool can_support_io_configuration(const ARDOUR::ChanCount& in,
+		ARDOUR::ChanCount& out)
+	{
+		out = in;
+		return in.n_audio() > 0;
+	}
+
+	void run(ARDOUR::BufferSet& bufs, ARDOUR::samplepos_t, ARDOUR::samplepos_t,
+		double, ARDOUR::pframes_t nframes, bool)
+	{
+		if (!check_active() || fVoice == NULL || nframes == 0)
+			return;
+		int nch = (int)bufs.count().n_audio();
+		if (nch < 1)
+			return;
+		if (nch > 8)
+			nch = 8;
+		float* chans[8];
+		for (int i = 0; i < nch; i++)
+			chans[i] = bufs.get_audio((size_t)i).data();
+		plugin_process_voice(fVoice, chans, nch, (int)nframes);
+	}
+
+	const std::string& track() const { return fTrack; }
+	const std::string& plug() const { return fPlug; }
+
+private:
+	std::string fTrack;
+	std::string fPlug;
+	void* fVoice;
+};
+
+struct BoundInsert {
+	std::string track;
+	std::string name;
+	std::shared_ptr<ARDOUR::Processor> proc;
+};
+
+std::vector<BoundInsert> gInserts;
+
+std::shared_ptr<ARDOUR::Route>
+route_named(ARDOUR::Session* session, const std::string& name)
+{
+	if (session == NULL)
+		return std::shared_ptr<ARDOUR::Route>();
+	std::shared_ptr<ARDOUR::RouteList const> list = session->get_routes();
+	if (!list)
+		return std::shared_ptr<ARDOUR::Route>();
+	for (auto const& route : *list) {
+		if (!route)
+			continue;
+		if (route->is_master() || route->is_auditioner() || route->is_monitor())
+			continue;
+		if (std::dynamic_pointer_cast<ARDOUR::Track>(route) == NULL)
+			continue;
+		if (route->name() == name)
+			return route;
+	}
+	return std::shared_ptr<ARDOUR::Route>();
+}
+
+std::shared_ptr<ARDOUR::Route>
+route_for_control(ARDOUR::Session* session, const char* name)
+{
+	if (session == NULL || name == NULL || name[0] == '\0')
+		return std::shared_ptr<ARDOUR::Route>();
+	std::shared_ptr<ARDOUR::Route> master = session->master_out();
+	if (master && master->name() == name)
+		return master;
+	return route_named(session, name);
+}
+
+ARDOUR::Session*
+borrow_session()
+{
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady || gSession == NULL)
+		return NULL;
+	return gSession;
+}
+
+void
+port_tail(const std::string& full, char* dest, size_t size)
+{
+	const char* text = full.c_str();
+	const char* slash = strrchr(text, '/');
+	if (slash != NULL && slash[1] != '\0')
+		text = slash + 1;
+	copy_text(dest, size, text);
+}
+
+void
+append_other(const std::string& full, std::string* into)
+{
+	const char* text = full.c_str();
+	if (strncmp(text, "ardour-ui:", 10) == 0)
+		text += 10;
+	if (!into->empty())
+		*into += ", ";
+	*into += text;
+}
+
+int
+list_inputs(const std::shared_ptr<ARDOUR::Route>& route, EngineInput* out, int max)
+{
+	if (!route || out == NULL || max <= 0 || !route->input())
+		return 0;
+	std::shared_ptr<ARDOUR::PortSet const> ports = route->input()->ports();
+	if (!ports)
+		return 0;
+	size_t n = ports->num_ports(ARDOUR::DataType::AUDIO);
+	int count = 0;
+	for (size_t i = 0; i < n && count < max; i++) {
+		std::shared_ptr<ARDOUR::Port> port = ports->port(ARDOUR::DataType::AUDIO, i);
+		if (!port)
+			continue;
+		port_tail(port->name(), out[count].port, sizeof(out[count].port));
+		std::string others;
+		std::vector<std::string> live;
+		port->get_connections(live);
+		if (!live.empty()) {
+			for (size_t c = 0; c < live.size(); c++)
+				append_other(live[c], &others);
+		} else {
+			XMLNode& state = port->get_state();
+			const XMLNodeList& kids = state.children();
+			for (XMLNodeList::const_iterator it = kids.begin(); it != kids.end(); ++it) {
+				if ((*it)->name() != "ExtConnection")
+					continue;
+				std::string other;
+				if (!(*it)->get_property("other", other) || other.empty())
+					continue;
+				append_other(other, &others);
+			}
+			delete &state;
+		}
+		if (others.empty())
+			others = "not connected";
+		copy_text(out[count].other, sizeof(out[count].other), others);
+		count++;
+	}
+	return count;
+}
+
+std::shared_ptr<ARDOUR::Port>
+audio_port(const std::shared_ptr<ARDOUR::IO>& io, int channel)
+{
+	if (!io || channel < 0)
+		return std::shared_ptr<ARDOUR::Port>();
+	std::shared_ptr<ARDOUR::PortSet> ports = io->ports();
+	if (!ports)
+		return std::shared_ptr<ARDOUR::Port>();
+	if ((uint32_t)channel >= ports->num_ports(ARDOUR::DataType::AUDIO))
+		return std::shared_ptr<ARDOUR::Port>();
+	return ports->port(ARDOUR::DataType::AUDIO, (uint32_t)channel);
+}
+
+int
+set_port_other(const std::shared_ptr<ARDOUR::IO>& io,
+	const std::shared_ptr<ARDOUR::Port>& port, const std::string& other)
+{
+	if (!io || !port)
+		return -1;
+	std::vector<std::string> live;
+	port->get_connections(live);
+	bool already = false;
+	for (size_t i = 0; i < live.size(); i++) {
+		if (!other.empty() && live[i] == other) {
+			already = true;
+			continue;
+		}
+		if (io->disconnect(port, live[i]) != 0) {
+			fprintf(stderr, "engine: disconnect %s from %s failed\n",
+				port->name().c_str(), live[i].c_str());
+		}
+	}
+	if (other.empty() || already)
+		return 0;
+	int rc = io->connect(port, other);
+	if (rc != 0) {
+		fprintf(stderr, "engine: connect %s to %s failed %d\n",
+			port->name().c_str(), other.c_str(), rc);
+	}
+	return rc;
+}
+
+void
+output_label_of(const std::shared_ptr<ARDOUR::Route>& route, char* dest, size_t size)
+{
+	copy_text(dest, size, "Off");
+	if (!route || !route->output())
+		return;
+	std::shared_ptr<ARDOUR::PortSet const> ports = route->output()->ports();
+	if (!ports)
+		return;
+	uint32_t n = ports->num_ports(ARDOUR::DataType::AUDIO);
+	bool any = false;
+	bool all_master = n > 0;
+	bool all_hdmi = n > 0;
+	for (uint32_t i = 0; i < n; i++) {
+		std::shared_ptr<ARDOUR::Port> port = ports->port(ARDOUR::DataType::AUDIO, i);
+		if (!port)
+			continue;
+		std::vector<std::string> live;
+		port->get_connections(live);
+		if (live.empty()) {
+			all_master = false;
+			all_hdmi = false;
+			continue;
+		}
+		any = true;
+		for (size_t c = 0; c < live.size(); c++) {
+			if (live[c].find("Master/audio_in") == std::string::npos)
+				all_master = false;
+			if (live[c].find("system:playback_") == std::string::npos)
+				all_hdmi = false;
+		}
+	}
+	if (!any)
+		copy_text(dest, size, "Off");
+	else if (all_master)
+		copy_text(dest, size, "Master");
+	else if (all_hdmi)
+		copy_text(dest, size, "HDMI");
+	else
+		copy_text(dest, size, "Custom");
+}
+
+bool
+playback_port(int index, std::string* name)
+{
+	ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::instance();
+	if (engine == NULL || name == NULL || index < 0)
+		return false;
+	std::vector<std::string> sinks;
+	ARDOUR::PortFlags flags = (ARDOUR::PortFlags)(ARDOUR::IsInput | ARDOUR::IsPhysical);
+	engine->get_ports("", ARDOUR::DataType::AUDIO, flags, sinks);
+	std::vector<std::string> play;
+	for (size_t i = 0; i < sinks.size(); i++) {
+		if (sinks[i].find("playback_") != std::string::npos)
+			play.push_back(sinks[i]);
+	}
+	std::sort(play.begin(), play.end());
+	if (index >= (int)play.size())
+		return false;
+	*name = play[(size_t)index];
+	return true;
+}
+
+void
+log_ports(const char* name, const std::shared_ptr<ARDOUR::IO>& io, const char* side)
+{
+	if (io == NULL)
+		return;
+	std::shared_ptr<ARDOUR::PortSet const> ports = io->ports();
+	if (!ports)
+		return;
+	size_t n = ports->num_ports(ARDOUR::DataType::AUDIO);
+	for (size_t i = 0; i < n; i++) {
+		std::shared_ptr<ARDOUR::Port> port = ports->port(ARDOUR::DataType::AUDIO, i);
+		if (!port)
+			continue;
+		std::vector<std::string> connected;
+		port->get_connections(connected);
+		fprintf(stderr, "engine: ports %s %s %u %s ->",
+			name, side, (unsigned)(i + 1), port->name().c_str());
+		if (connected.empty())
+			fprintf(stderr, " (none)");
+		for (size_t c = 0; c < connected.size(); c++)
+			fprintf(stderr, " %s", connected[c].c_str());
+		fprintf(stderr, "\n");
+	}
+}
+
+void
+fill_strip(const std::shared_ptr<ARDOUR::Route>& route, EngineStrip* out)
+{
+	memset(out, 0, sizeof(*out));
+	out->fader = kFaderUnity;
+	if (!route)
+		return;
+	copy_text(out->name, sizeof(out->name), route->name());
+	std::shared_ptr<ARDOUR::GainControl> gain = route->gain_control();
+	if (gain)
+		out->fader = fader_pos_from_gain((float)gain->get_value());
+	std::shared_ptr<ARDOUR::AutomationControl> pan = route->pan_azimuth_control();
+	if (pan)
+		out->pan = (float)((pan->get_value() * 2.0) - 1.0);
+	if (route->mute_control())
+		out->mute = route->mute_control()->muted_by_self() ? 1 : 0;
+	if (route->solo_control())
+		out->solo = route->solo_control()->self_soloed() ? 1 : 0;
+	std::shared_ptr<ARDOUR::Track> track
+		= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+	if (track && track->rec_enable_control())
+		out->rec = track->rec_enable_control()->get_value() >= 0.5 ? 1 : 0;
+	if (route->monitoring_control()) {
+		out->input = route->monitoring_control()->monitoring_choice()
+			== ARDOUR::MonitorInput ? 1 : 0;
+	}
+	fprintf(stderr,
+		"engine: strip %s fader %.2f (%+.1f dB) pan %.2f mute %d solo %d rec %d monitor %d\n",
+		out->name, out->fader, fader_db(out->fader), out->pan,
+		out->mute, out->solo, out->rec, out->input);
+	log_ports(out->name, route->input(), "in");
+	log_ports(out->name, route->output(), "out");
+	EngineInput inputs[8];
+	int nIn = list_inputs(route, inputs, 8);
+	for (int i = 0; i < nIn; i++) {
+		fprintf(stderr, "engine: input %s %s -> %s\n",
+			out->name, inputs[i].port, inputs[i].other);
+	}
+}
+
+void
+log_gain_step(const char* name, double coeff)
+{
+	float db = coeff <= 0.0000001 ? -90.f : fader_db(fader_pos_from_gain((float)coeff));
+	int step = (int)lroundf(db * 2.f);
+	struct Slot {
+		char name[96];
+		int step;
+		int used;
+	};
+	static Slot slots[16];
+	for (int i = 0; i < 16; i++) {
+		if (!slots[i].used || strcmp(slots[i].name, name) != 0)
+			continue;
+		if (slots[i].step == step)
+			return;
+		slots[i].step = step;
+		fprintf(stderr, "engine: gain %s %+.1f dB\n", name, db);
+		return;
+	}
+	for (int i = 0; i < 16; i++) {
+		if (slots[i].used)
+			continue;
+		slots[i].used = 1;
+		snprintf(slots[i].name, sizeof(slots[i].name), "%s", name);
+		slots[i].step = step;
+		fprintf(stderr, "engine: gain %s %+.1f dB\n", name, db);
+		return;
+	}
+}
+
+} // namespace
+
+void
+engine_set_inserts(const char* track, const char* const* names, int count)
+{
+	if (track == NULL || track[0] == '\0')
+		return;
+	if (count < 0)
+		count = 0;
+	if (count > 4)
+		count = 4;
+	if (names == NULL)
+		count = 0;
+
+	std::vector<std::string> wanted;
+	for (int i = 0; i < count; i++) {
+		if (names[i] != NULL && names[i][0] != '\0')
+			wanted.push_back(names[i]);
+	}
+
+	std::vector<std::string> current;
+	for (size_t i = 0; i < gInserts.size(); i++) {
+		if (gInserts[i].track == track)
+			current.push_back(gInserts[i].name);
+	}
+	bool same = current.size() == wanted.size();
+	for (size_t i = 0; same && i < wanted.size(); i++) {
+		if (current[i] != wanted[i])
+			same = false;
+	}
+	if (same)
+		return;
+
+	ARDOUR::Session* session = NULL;
+	std::shared_ptr<ARDOUR::Route> route;
+	{
+		std::lock_guard<std::mutex> guard(gMu);
+		if (gPhase.load() != kReady || gSession == NULL)
+			return;
+		session = gSession;
+		route = route_named(session, track);
+	}
+	if (!route) {
+		if (!wanted.empty()) {
+			fprintf(stderr, "engine: no route named %s, insert not heard\n",
+				track);
+		}
+		return;
+	}
+
+	for (size_t i = 0; i < gInserts.size();) {
+		if (gInserts[i].track != track) {
+			i++;
+			continue;
+		}
+		int removed = route->remove_processor(gInserts[i].proc, NULL, true);
+		if (removed != 0) {
+			fprintf(stderr, "engine: remove insert %s on %s failed %d\n",
+				gInserts[i].name.c_str(), track, removed);
+		}
+		gInserts.erase(gInserts.begin() + (long)i);
+	}
+
+	for (size_t i = 0; i < wanted.size(); i++) {
+		void* voice = plugin_prepare_insert_name(track, wanted[i].c_str());
+		if (voice == NULL) {
+			fprintf(stderr, "engine: insert %s on %s did not load\n",
+				wanted[i].c_str(), track);
+			continue;
+		}
+		std::shared_ptr<MwInsert> insert(new MwInsert(*session, track,
+			wanted[i], voice));
+		int added = route->add_processor(insert, ARDOUR::PreFader, NULL, true);
+		if (added != 0) {
+			fprintf(stderr, "engine: insert %s on %s failed %d\n",
+				wanted[i].c_str(), track, added);
+			plugin_release_insert(track, wanted[i].c_str());
+			continue;
+		}
+		BoundInsert bound;
+		bound.track = track;
+		bound.name = wanted[i];
+		bound.proc = insert;
+		gInserts.push_back(bound);
+		fprintf(stderr, "engine: insert %s on %s\n", wanted[i].c_str(), track);
+	}
+
+	for (size_t i = 0; i < current.size(); i++) {
+		bool kept = false;
+		for (size_t n = 0; n < gInserts.size(); n++) {
+			if (gInserts[n].track == track && gInserts[n].name == current[i])
+				kept = true;
+		}
+		if (!kept)
+			plugin_release_insert(track, current[i].c_str());
+	}
+}
+
+bool
+engine_set_insert_enabled(const char* track, int index, int enabled)
+{
+	if (track == NULL || track[0] == '\0' || index < 0)
+		return false;
+	int seen = 0;
+	for (size_t i = 0; i < gInserts.size(); i++) {
+		if (gInserts[i].track != track)
+			continue;
+		if (seen != index) {
+			seen++;
+			continue;
+		}
+		if (!gInserts[i].proc)
+			return false;
+		bool want = enabled != 0;
+		if (gInserts[i].proc->enabled() == want)
+			return true;
+		gInserts[i].proc->enable(want);
+		fprintf(stderr, "engine: insert %s on %s %s\n",
+			gInserts[i].name.c_str(), track, want ? "on" : "bypassed");
+		return true;
+	}
+	return false;
+}
+
+bool
+engine_strip(int index, EngineStrip* out)
+{
+	if (out == NULL || gPhase.load() != kReady)
+		return false;
+	if (index < 0 || index >= (int)gTracks.size())
+		return false;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	std::shared_ptr<ARDOUR::Route> route = route_named(session, gTracks[(size_t)index].name);
+	if (!route)
+		return false;
+	fill_strip(route, out);
+	return true;
+}
+
+bool
+engine_master(EngineStrip* out)
+{
+	if (out == NULL)
+		return false;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	std::shared_ptr<ARDOUR::Route> master = session->master_out();
+	if (!master)
+		return false;
+	fill_strip(master, out);
+	return true;
+}
+
+int
+engine_inputs(const char* name, EngineInput* out, int max)
+{
+	if (out == NULL || max <= 0)
+		return 0;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return 0;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route)
+		return 0;
+	return list_inputs(route, out, max);
+}
+
+int
+engine_input_choices(const char* name, int channel, EngineEnd* out, int max)
+{
+	if (out == NULL || max <= 0 || channel < 0)
+		return 0;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return 0;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route)
+		return 0;
+	std::shared_ptr<ARDOUR::Port> ours = audio_port(route->input(), channel);
+	if (!ours)
+		return 0;
+
+	std::vector<std::string> live;
+	ours->get_connections(live);
+	int count = 0;
+	memset(&out[0], 0, sizeof(out[0]));
+	copy_text(out[0].label, sizeof(out[0].label), "Off");
+	out[0].current = live.empty() ? 1 : 0;
+	count = 1;
+
+	std::shared_ptr<ARDOUR::RouteList const> routes = session->get_routes();
+	if (routes) {
+		for (ARDOUR::RouteList::const_iterator it = routes->begin();
+			it != routes->end() && count < max; ++it) {
+			std::shared_ptr<ARDOUR::Route> other = *it;
+			if (!other || other->name() == route->name())
+				continue;
+			std::shared_ptr<ARDOUR::Port> src = audio_port(other->output(), channel);
+			if (!src)
+				continue;
+			EngineEnd& row = out[count];
+			memset(&row, 0, sizeof(row));
+			copy_text(row.id, sizeof(row.id), src->name());
+			copy_text(row.label, sizeof(row.label), other->name());
+			for (size_t c = 0; c < live.size(); c++) {
+				if (live[c] == src->name())
+					row.current = 1;
+			}
+			count++;
+		}
+	}
+
+	ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::instance();
+	if (engine != NULL && count < max) {
+		std::vector<std::string> caps;
+		ARDOUR::PortFlags flags = (ARDOUR::PortFlags)(ARDOUR::IsOutput | ARDOUR::IsPhysical);
+		engine->get_ports("", ARDOUR::DataType::AUDIO, flags, caps);
+		std::sort(caps.begin(), caps.end());
+		for (size_t i = 0; i < caps.size() && count < max; i++) {
+			bool seen = false;
+			for (int row = 0; row < count; row++) {
+				if (caps[i] == out[row].id)
+					seen = true;
+			}
+			if (seen)
+				continue;
+			EngineEnd& row = out[count];
+			memset(&row, 0, sizeof(row));
+			copy_text(row.id, sizeof(row.id), caps[i]);
+			const char* label = caps[i].c_str();
+			if (strncmp(label, "system:", 7) == 0)
+				label += 7;
+			copy_text(row.label, sizeof(row.label), label);
+			for (size_t c = 0; c < live.size(); c++) {
+				if (live[c] == caps[i])
+					row.current = 1;
+			}
+			count++;
+		}
+	}
+	return count;
+}
+
+bool
+engine_set_input(const char* name, int channel, const char* other_port)
+{
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route)
+		return false;
+	std::shared_ptr<ARDOUR::Port> port = audio_port(route->input(), channel);
+	if (!port)
+		return false;
+	std::string dest = other_port != NULL ? other_port : "";
+	if (dest == "Off")
+		dest.clear();
+	if (!dest.empty()) {
+		ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::instance();
+		if (engine == NULL || !engine->get_port_by_name(dest)) {
+			fprintf(stderr, "engine: input %s no port %s\n",
+				route->name().c_str(), dest.c_str());
+			return false;
+		}
+		std::shared_ptr<ARDOUR::Port> self = audio_port(route->output(), channel);
+		if (self && self->name() == dest)
+			return false;
+	}
+	int rc = set_port_other(route->input(), port, dest);
+	fprintf(stderr, "engine: input %s %s -> %s\n",
+		route->name().c_str(), port->name().c_str(),
+		dest.empty() ? "(none)" : dest.c_str());
+	log_ports(route->name().c_str(), route->input(), "in");
+	return rc == 0;
+}
+
+bool
+engine_set_output(const char* name, const char* which)
+{
+	ensure_pool();
+	if (which == NULL)
+		return false;
+	bool want_master = strcmp(which, "Master") == 0;
+	bool want_hdmi = strcmp(which, "HDMI") == 0;
+	bool want_off = strcmp(which, "Off") == 0;
+	if (!want_master && !want_hdmi && !want_off)
+		return false;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->output())
+		return false;
+	if (want_master && route->is_master())
+		return false;
+	if (want_hdmi && !route->is_master())
+		return false;
+
+	std::shared_ptr<ARDOUR::PortSet> ports = route->output()->ports();
+	uint32_t n = ports ? ports->num_ports(ARDOUR::DataType::AUDIO) : 0;
+	if (n == 0)
+		return false;
+	std::vector<std::string> dest(n);
+	if (want_master) {
+		std::shared_ptr<ARDOUR::Route> master = session->master_out();
+		if (!master)
+			return false;
+		for (uint32_t i = 0; i < n; i++) {
+			std::shared_ptr<ARDOUR::Port> in = audio_port(master->input(), (int)i);
+			if (!in)
+				return false;
+			dest[i] = in->name();
+		}
+	} else if (want_hdmi) {
+		for (uint32_t i = 0; i < n; i++) {
+			if (!playback_port((int)i, &dest[i]))
+				return false;
+		}
+	}
+
+	bool ok = true;
+	for (uint32_t i = 0; i < n; i++) {
+		std::shared_ptr<ARDOUR::Port> port = ports->port(ARDOUR::DataType::AUDIO, i);
+		if (set_port_other(route->output(), port, dest[i]) != 0)
+			ok = false;
+	}
+	char label[32];
+	output_label_of(route, label, sizeof(label));
+	fprintf(stderr, "engine: output %s -> %s (%s)\n",
+		route->name().c_str(), which, label);
+	log_ports(route->name().c_str(), route->output(), "out");
+	if (want_master || want_off) {
+		std::shared_ptr<ARDOUR::Route> master = session->master_out();
+		if (master)
+			log_ports(master->name().c_str(), master->input(), "in");
+	}
+	return ok;
+}
+
+void
+engine_output_label(const char* name, char* dest, int size)
+{
+	if (dest == NULL || size <= 0)
+		return;
+	dest[0] = '\0';
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route)
+		return;
+	output_label_of(route, dest, (size_t)size);
+}
+
+bool
+engine_save()
+{
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	if (!session->writable()) {
+		fprintf(stderr, "engine: save refused, session is read-only\n");
+		return false;
+	}
+	int rc = session->save_state("");
+	fprintf(stderr, "engine: save %d\n", rc);
+	return rc == 0;
+}
+
+bool
+engine_dirty()
+{
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	return session->dirty();
+}
+
+bool
+engine_session_info(char* dir, int dirSize, char* snap, int snapSize)
+{
+	if (dir != NULL && dirSize > 0)
+		dir[0] = '\0';
+	if (snap != NULL && snapSize > 0)
+		snap[0] = '\0';
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return false;
+	if (dir != NULL && dirSize > 0)
+		snprintf(dir, (size_t)dirSize, "%s", session->path().c_str());
+	if (snap != NULL && snapSize > 0)
+		snprintf(snap, (size_t)snapSize, "%s", session->snap_name().c_str());
+	return true;
+}
+
+static bool
+restore_session(ARDOUR::AudioEngine* audio, const std::string& dir,
+	const std::string& snap)
+{
+	try {
+		gSession = new ARDOUR::Session(*audio, dir, snap);
+		return gSession != NULL;
+	} catch (failed_constructor& err) {
+		fprintf(stderr, "engine: restore failed %s\n", err.what());
+	} catch (ARDOUR::SessionException& err) {
+		fprintf(stderr, "engine: restore failed %s\n", err.what());
+	} catch (std::exception& err) {
+		fprintf(stderr, "engine: restore failed %s\n", err.what());
+	} catch (...) {
+		fprintf(stderr, "engine: restore failed\n");
+	}
+	gSession = NULL;
+	return false;
+}
+
+// Drops the current session and installs the one make() returns.
+// make() runs with no session installed. On a throw or a NULL, the
+// previous session is opened again. The audio device stays running.
+template <typename Make>
+static bool
+exchange_session(Make make, const char* tag)
+{
+	ARDOUR::AudioEngine* audio = ARDOUR::AudioEngine::instance();
+	if (audio == NULL || !audio->running()) {
+		fprintf(stderr, "engine: %s refused, engine down\n", tag);
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady || gSession == NULL) {
+		fprintf(stderr, "engine: %s refused, not ready\n", tag);
+		return false;
+	}
+	ensure_pool();
+	if (gSession->transport_rolling())
+		gSession->request_stop(false, false, ARDOUR::TRS_UI);
+	std::string oldDir = gSession->path();
+	std::string oldSnap = gSession->snap_name();
+	gPhase.store(kStarting);
+	gInserts.clear();
+	delete gSession;
+	gSession = NULL;
+	try {
+		gSession = make(audio);
+	} catch (failed_constructor& err) {
+		fprintf(stderr, "engine: %s failed %s\n", tag, err.what());
+		gSession = NULL;
+	} catch (ARDOUR::SessionException& err) {
+		fprintf(stderr, "engine: %s failed %s\n", tag, err.what());
+		gSession = NULL;
+	} catch (std::exception& err) {
+		fprintf(stderr, "engine: %s failed %s\n", tag, err.what());
+		gSession = NULL;
+	} catch (...) {
+		fprintf(stderr, "engine: %s failed\n", tag);
+		gSession = NULL;
+	}
+	if (gSession == NULL) {
+		if (!restore_session(audio, oldDir, oldSnap)) {
+			gTracks.clear();
+			gRegions.clear();
+			gPhase.store(kIdle);
+			gStatus = "Engine is not connected.";
+			fprintf(stderr, "engine: %s restore failed\n", tag);
+			return false;
+		}
+		collect_arrangement(gSession, gRate > 0 ? gRate : 48000);
+		gPhase.store(kReady);
+		fprintf(stderr, "engine: %s restored %s\n", tag, oldSnap.c_str());
+		return false;
+	}
+	int rate = (int)audio->sample_rate();
+	if (rate < 1)
+		rate = gRate > 0 ? gRate : 48000;
+	collect_arrangement(gSession, rate);
+	char line[240];
+	snprintf(line, sizeof(line), "%s ready, %s",
+		gBackend.c_str(), gSession->snap_name().c_str());
+	gStatus = line;
+	gPhase.store(kReady);
+	return true;
+}
+
+bool
+engine_save_snapshot(const char* name, int switch_to)
+{
+	if (!session_word(name)) {
+		fprintf(stderr, "engine: snapshot refused\n");
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady || gSession == NULL) {
+		fprintf(stderr, "engine: snapshot refused, not ready\n");
+		return false;
+	}
+	if (!gSession->writable()) {
+		fprintf(stderr, "engine: snapshot refused, session is read-only\n");
+		return false;
+	}
+	// switch_to_snapshot asserts when the name is the current snapshot.
+	bool same = gSession->snap_name() == name;
+	if (switch_to && same) {
+		fprintf(stderr, "engine: snapshot refused %s\n", name);
+		return false;
+	}
+	int rc;
+	if (!switch_to && same)
+		rc = gSession->save_state("");
+	else
+		rc = gSession->save_state(name, false, switch_to != 0);
+	fprintf(stderr, "engine: snapshot %s %s %d\n", name,
+		switch_to ? "switch" : "stay", rc);
+	if (rc == 0 && switch_to)
+		collect_arrangement(gSession, gRate > 0 ? gRate : 48000);
+	return rc == 0;
+}
+
+bool
+engine_save_copy(const char* parent, const char* name, int switch_to,
+	int copy_media, int copy_external, int include_media)
+{
+	char dest[PATH_MAX];
+	if (!child_dir(parent, name, dest, sizeof(dest))) {
+		fprintf(stderr, "engine: save-as refused\n");
+		return false;
+	}
+	if (path_under(dest, kRealSession)) {
+		fprintf(stderr, "engine: save-as refused %s\n", dest);
+		return false;
+	}
+	if (Glib::file_test(dest, Glib::FILE_TEST_EXISTS)) {
+		fprintf(stderr, "engine: save-as refused, exists %s\n", dest);
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady || gSession == NULL) {
+		fprintf(stderr, "engine: save-as refused, not ready\n");
+		return false;
+	}
+	if (!gSession->writable()) {
+		fprintf(stderr, "engine: save-as refused, session is read-only\n");
+		return false;
+	}
+	ensure_pool();
+	if (gSession->transport_rolling())
+		gSession->request_stop(false, false, ARDOUR::TRS_UI);
+	ARDOUR::Session::SaveAs spec;
+	spec.new_parent_folder = Glib::path_get_dirname(dest);
+	spec.new_name = name;
+	spec.switch_to = switch_to != 0;
+	spec.include_media = include_media != 0;
+	spec.copy_media = copy_media != 0;
+	spec.copy_external = copy_external != 0;
+	int rc = gSession->save_as(spec);
+	const char* folder = spec.final_session_folder_name.empty()
+		? dest : spec.final_session_folder_name.c_str();
+	if (rc != 0) {
+		fprintf(stderr, "engine: save-as failed %s\n",
+			spec.failure_message.c_str());
+	}
+	fprintf(stderr, "engine: save-as %s %s %d\n", folder,
+		switch_to ? "switch" : "stay", rc);
+	if (rc == 0 && switch_to)
+		collect_arrangement(gSession, gRate > 0 ? gRate : 48000);
+	return rc == 0;
+}
+
+bool
+engine_rename_session(const char* name)
+{
+	if (!session_word(name)) {
+		fprintf(stderr, "engine: rename refused\n");
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady || gSession == NULL) {
+		fprintf(stderr, "engine: rename refused, not ready\n");
+		return false;
+	}
+	std::string current = gSession->path();
+	// Session::rename renames the directory. home/live is the folder
+	// the next launch opens. home/test is the untouched original.
+	if (current == kLiveSession || same_path(current.c_str(), kLiveSession)
+		|| current == kRealSession || path_under(current.c_str(), kRealSession)) {
+		fprintf(stderr, "engine: rename refused %s\n", current.c_str());
+		return false;
+	}
+	std::string before = current;
+	int rc = gSession->rename(name);
+	std::string after = gSession->path();
+	bool changed = !same_path(before.c_str(), after.c_str());
+	fprintf(stderr, "engine: rename %s %d\n", after.c_str(), rc);
+	if (rc != 0 || !changed)
+		return false;
+	collect_arrangement(gSession, gRate > 0 ? gRate : 48000);
+	return true;
+}
+
+bool
+engine_open_session(const char* dir, const char* snap)
+{
+	if (!session_word(snap) || dir == NULL || dir[0] == '\0') {
+		fprintf(stderr, "engine: open refused\n");
+		return false;
+	}
+	char folder[PATH_MAX];
+	if (!resolve_path(dir, folder, sizeof(folder))) {
+		fprintf(stderr, "engine: open refused\n");
+		return false;
+	}
+	if (strcmp(folder, kRealSession) == 0 || path_under(folder, kRealSession)) {
+		fprintf(stderr, "engine: open refused %s\n", folder);
+		return false;
+	}
+	std::string xml = Glib::build_filename(folder,
+		std::string(snap) + ARDOUR::statefile_suffix);
+	if (!Glib::file_test(xml, Glib::FILE_TEST_IS_REGULAR)) {
+		fprintf(stderr, "engine: open refused, missing %s\n", xml.c_str());
+		return false;
+	}
+	float rate = 0;
+	ARDOUR::SampleFormat format;
+	std::string version;
+	if (ARDOUR::Session::get_info_from_path(xml, rate, format, version) != 0
+		|| rate < 1.f) {
+		fprintf(stderr, "engine: open refused, unreadable %s\n", xml.c_str());
+		return false;
+	}
+	ARDOUR::AudioEngine* audio = ARDOUR::AudioEngine::instance();
+	if (audio != NULL && fabs((double)audio->sample_rate() - (double)rate) > 1.0) {
+		fprintf(stderr, "engine: open refused, rate %.0f\n", rate);
+		return false;
+	}
+	std::string folderStr(folder);
+	std::string snapStr(snap);
+	bool ok = exchange_session([&](ARDOUR::AudioEngine* engine) -> ARDOUR::Session* {
+		return new ARDOUR::Session(*engine, folderStr, snapStr);
+	}, "open");
+	if (!ok || gSession == NULL)
+		return false;
+	fprintf(stderr, "engine: open %s %s tracks %d regions %d\n",
+		gSession->snap_name().c_str(), gSession->path().c_str(),
+		(int)gTracks.size(), (int)gRegions.size());
+	return true;
+}
+
+bool
+engine_new_session(const char* parent, const char* name)
+{
+	char dest[PATH_MAX];
+	if (!child_dir(parent, name, dest, sizeof(dest))) {
+		fprintf(stderr, "engine: new refused\n");
+		return false;
+	}
+	if (strcmp(dest, kRealSession) == 0 || path_under(dest, kRealSession)) {
+		fprintf(stderr, "engine: new refused %s\n", dest);
+		return false;
+	}
+	if (Glib::file_test(dest, Glib::FILE_TEST_EXISTS)) {
+		fprintf(stderr, "engine: new refused, exists %s\n", dest);
+		return false;
+	}
+	std::string destStr(dest);
+	std::string nameStr(name);
+	bool ok = exchange_session([&](ARDOUR::AudioEngine* engine) -> ARDOUR::Session* {
+		ARDOUR::Session* session = NULL;
+		try {
+			ARDOUR::BusProfile profile;
+			profile.master_out_channels = 2;
+			session = new ARDOUR::Session(*engine, destStr, nameStr, &profile,
+				"", false, 0);
+			int rc = session->save_state(nameStr);
+			if (rc != 0) {
+				fprintf(stderr, "engine: new failed save %d\n", rc);
+				delete session;
+				return NULL;
+			}
+			fprintf(stderr, "engine: new %s\n", session->path().c_str());
+			return session;
+		} catch (...) {
+			delete session;
+			throw;
+		}
+	}, "new");
+	return ok && gSession != NULL;
+}
+
+float
+engine_set_gain(const char* name, float position)
+{
+	ensure_pool();
+	if (position < 0.f)
+		position = 0.f;
+	if (position > 1.f)
+		position = 1.f;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return position;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->gain_control())
+		return position;
+
+	double want = gain_from_fader(position);
+	std::shared_ptr<ARDOUR::GainControl> gain = route->gain_control();
+	double applied = want;
+	if (applied < gain->lower())
+		applied = gain->lower();
+	if (applied > gain->upper())
+		applied = gain->upper();
+	if (fabs(gain->get_value() - applied) > 0.0001)
+		gain->set_value(applied, PBD::Controllable::NoGroup);
+	// mastervolume is the LAN amp. It stays inactive unless
+	// use-master-volume is on. Keep it with the audible fader.
+	if (route->is_master() && route->volume_control()) {
+		std::shared_ptr<ARDOUR::GainControl> volume = route->volume_control();
+		double master = applied;
+		if (master < volume->lower())
+			master = volume->lower();
+		if (master > volume->upper())
+			master = volume->upper();
+		if (fabs(volume->get_value() - master) > 0.0001)
+			volume->set_value(master, PBD::Controllable::NoGroup);
+	}
+	log_gain_step(route->name().c_str(), applied);
+	if (fabs(applied - want) < 0.0001)
+		return position;
+	return fader_pos_from_gain((float)applied);
+}
+
+float
+engine_set_pan(const char* name, float pan)
+{
+	ensure_pool();
+	if (pan < -1.f)
+		pan = -1.f;
+	if (pan > 1.f)
+		pan = 1.f;
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return pan;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	std::shared_ptr<ARDOUR::AutomationControl> control;
+	if (route)
+		control = route->pan_azimuth_control();
+	if (!control) {
+		static char warned[8][96];
+		static int nwarn = 0;
+		const char* label = name != NULL ? name : "";
+		bool seen = false;
+		for (int i = 0; i < nwarn; i++) {
+			if (strcmp(warned[i], label) == 0)
+				seen = true;
+		}
+		if (!seen && nwarn < 8) {
+			snprintf(warned[nwarn], sizeof(warned[0]), "%s", label);
+			nwarn++;
+			fprintf(stderr, "engine: pan %s has no azimuth\n", label);
+		}
+		return pan;
+	}
+	double azimuth = ((double)pan + 1.0) / 2.0;
+	if (azimuth < control->lower())
+		azimuth = control->lower();
+	if (azimuth > control->upper())
+		azimuth = control->upper();
+	if (fabs(control->get_value() - azimuth) > 0.0001)
+		control->set_value(azimuth, PBD::Controllable::NoGroup);
+	float shown = (float)((control->get_value() * 2.0) - 1.0);
+	int step = (int)lroundf(shown * 20.f);
+	struct Slot {
+		char name[96];
+		int step;
+		int used;
+	};
+	static Slot slots[8];
+	const char* label = route->name().c_str();
+	for (int i = 0; i < 8; i++) {
+		if (!slots[i].used || strcmp(slots[i].name, label) != 0)
+			continue;
+		if (slots[i].step == step)
+			return shown;
+		slots[i].step = step;
+		fprintf(stderr, "engine: pan %s %.2f\n", label, shown);
+		return shown;
+	}
+	for (int i = 0; i < 8; i++) {
+		if (slots[i].used)
+			continue;
+		slots[i].used = 1;
+		snprintf(slots[i].name, sizeof(slots[i].name), "%s", label);
+		slots[i].step = step;
+		fprintf(stderr, "engine: pan %s %.2f\n", label, shown);
+		break;
+	}
+	return shown;
+}
+
+bool
+engine_set_mute(const char* name, int on)
+{
+	// Mute is a realtime control. set_value queues a SessionEvent, and
+	// that allocation fatals on a thread that has no event pool.
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return true;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->mute_control())
+		return false;
+	bool want = on != 0;
+	if (route->mute_control()->muted_by_self() == want)
+		return true;
+	route->mute_control()->set_value(want ? 1.0 : 0.0, PBD::Controllable::NoGroup);
+	fprintf(stderr, "engine: mute %s %d\n", route->name().c_str(), want ? 1 : 0);
+	return true;
+}
+
+bool
+engine_set_solo(const char* name, int on)
+{
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return true;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->can_solo() || !route->solo_control()) {
+		fprintf(stderr, "engine: %s cannot solo\n", name != NULL ? name : "");
+		return false;
+	}
+	bool want = on != 0;
+	if (route->solo_control()->self_soloed() == want)
+		return true;
+	route->solo_control()->set_value(want ? 1.0 : 0.0, PBD::Controllable::NoGroup);
+	fprintf(stderr, "engine: solo %s %d\n", route->name().c_str(), want ? 1 : 0);
+	return true;
+}
+
+bool
+engine_set_monitor(const char* name, int on)
+{
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return true;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->monitoring_control())
+		return false;
+	// Disk is the playback monitor. Input hears the track input. Neither
+	// choice opens the ALSA capture device.
+	int choice = on ? (int)ARDOUR::MonitorInput : (int)ARDOUR::MonitorDisk;
+	std::shared_ptr<ARDOUR::MonitorControl> control = route->monitoring_control();
+	if ((int)control->monitoring_choice() == choice)
+		return true;
+	control->set_value((double)choice, PBD::Controllable::NoGroup);
+	fprintf(stderr, "engine: monitor %s %s\n", route->name().c_str(),
+		on ? "input" : "disk");
+	return true;
+}
+
+float
+engine_meter(const char* name)
+{
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return 0.f;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route || !route->peak_meter())
+		return 0.f;
+	std::shared_ptr<ARDOUR::PeakMeter> meter = route->peak_meter();
+	ARDOUR::ChanCount streams = meter->input_streams();
+	uint32_t midi = streams.n_midi();
+	uint32_t audio = streams.n_audio();
+	if (audio > 2)
+		audio = 2;
+	float db = -1.0e30f;
+	bool any = false;
+	for (uint32_t i = 0; i < audio; i++) {
+		float level = meter->meter_level(midi + i, ARDOUR::MeterPeak);
+		if (level > db) {
+			db = level;
+			any = true;
+		}
+	}
+	if (!any)
+		return 0.f;
+	return fader_pos_from_db(db);
+}
+
+void
+engine_keep_clean()
+{
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL || session->writable())
+		return;
+	if (session->dirty())
+		session->unset_dirty(false);
+}
+
+bool
+engine_track(int index, EngineTrack* out)
+{
+	if (out == NULL || gPhase.load() != kReady)
+		return false;
+	if (index < 0 || index >= (int)gTracks.size())
+		return false;
+	*out = gTracks[(size_t)index];
+	return true;
+}
+
+int
+engine_region_count()
+{
+	if (gPhase.load() != kReady)
+		return 0;
+	return (int)gRegions.size();
+}
+
+bool
+engine_region(int index, EngineRegion* out)
+{
+	if (out == NULL || gPhase.load() != kReady)
+		return false;
+	if (index < 0 || index >= (int)gRegions.size())
+		return false;
+	*out = gRegions[(size_t)index];
+	return true;
+}
+
+double
+engine_playhead_beats()
+{
+	if (gPhase.load() != kReady)
+		return 0;
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gSession == NULL)
+		return 0;
+	// use() asserts a thread-local map. The window thread has never fetched one.
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map)
+		return 0;
+	Temporal::Beats beats = map->quarters_at_sample(gSession->transport_sample());
+	return Temporal::DoubleableBeats(beats).to_double();
+}
+
+static const int64_t kRegionSlack = 64;
+
+static ARDOUR::samplepos_t
+beat_samples(const Temporal::TempoMap::SharedPtr& map, double beats)
+{
+	if (!map)
+		return 0;
+	if (beats < 0)
+		beats = 0;
+	return map->sample_at(Temporal::Beats::from_double(beats));
+}
+
+static ARDOUR::samplecnt_t
+beat_span(const Temporal::TempoMap::SharedPtr& map, double beats)
+{
+	ARDOUR::samplepos_t zero = beat_samples(map, 0);
+	ARDOUR::samplepos_t at = beat_samples(map, beats);
+	if (at < zero)
+		return 0;
+	return at - zero;
+}
+
+static bool
+samples_near(int64_t a, int64_t b)
+{
+	int64_t delta = a - b;
+	if (delta < 0)
+		delta = -delta;
+	return delta <= kRegionSlack;
+}
+
+static std::shared_ptr<ARDOUR::Playlist>
+playlist_named(ARDOUR::Session* session, const std::string& name)
+{
+	std::shared_ptr<ARDOUR::Route> route = route_named(session, name);
+	std::shared_ptr<ARDOUR::Track> track
+		= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+	if (!track || track->data_type() != ARDOUR::DataType::AUDIO)
+		return std::shared_ptr<ARDOUR::Playlist>();
+	return track->playlist();
+}
+
+static const char*
+clip_label(const Clip& clip)
+{
+	if (clip.name.Length() > 0)
+		return clip.name.String();
+	return "region";
+}
+
+void
+engine_sync_arrangement(Song& song)
+{
+	if (!engine_ok())
+		return;
+	static int depth = 0;
+	if (depth != 0)
+		return;
+	struct Guard {
+		int& depth;
+		explicit Guard(int& depth)
+			:
+			depth(depth)
+		{
+			depth++;
+		}
+		~Guard()
+		{
+			depth--;
+		}
+	} guard(depth);
+
+	ensure_pool();
+
+	ARDOUR::Session* session = NULL;
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL)
+			return;
+		session = gSession;
+	}
+
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map) {
+		fprintf(stderr, "engine: arrange sync has no tempo map\n");
+		return;
+	}
+
+	try {
+		struct Want {
+			int index;
+			std::string id;
+			std::string track;
+			bool midi;
+			bool routed;
+			bool hold;
+			ARDOUR::samplepos_t position;
+			ARDOUR::samplecnt_t length;
+			ARDOUR::samplepos_t offset;
+			bool muted;
+		};
+
+		std::vector<Want> wants;
+		for (int i = 0; i < (int)song.clips.size(); i++) {
+			const Clip& clip = song.clips[(size_t)i];
+			if (clip.regionId.Length() == 0)
+				continue;
+			Want want;
+			want.index = i;
+			want.id = clip.regionId.String();
+			want.midi = false;
+			want.routed = false;
+			want.hold = false;
+			want.track.clear();
+			if (clip.track >= 0 && clip.track < (int)song.tracks.size()) {
+				const Track& track = song.tracks[(size_t)clip.track];
+				want.track = track.name.String();
+				want.midi = track.midi;
+			}
+			want.position = beat_samples(map, clip.startBeat);
+			want.length = beat_span(map, clip.lengthBeats);
+			if (want.length < 1)
+				want.length = 1;
+			want.offset = beat_span(map, clip.offsetBeats);
+			want.muted = clip.muted;
+			wants.push_back(want);
+		}
+
+		for (size_t i = 0; i < wants.size(); i++) {
+			Want& want = wants[i];
+			const char* name = clip_label(song.clips[(size_t)want.index]);
+			if (want.track.empty()) {
+				fprintf(stderr, "engine: region %s track missing\n", name);
+				continue;
+			}
+			if (want.midi) {
+				fprintf(stderr, "engine: region %s track %s refused, midi\n",
+					name, want.track.c_str());
+				continue;
+			}
+			if (playlist_named(session, want.track))
+				want.routed = true;
+			else {
+				fprintf(stderr, "engine: region %s track %s missing\n",
+					name, want.track.c_str());
+			}
+		}
+
+		std::map<std::string, std::vector<int> > groups;
+		for (int i = 0; i < (int)wants.size(); i++)
+			groups[wants[(size_t)i].id].push_back(i);
+
+		for (auto& group : groups) {
+			if (group.second.size() < 2)
+				continue;
+			std::shared_ptr<ARDOUR::Region> region
+				= ARDOUR::RegionFactory::region_by_id(PBD::ID(group.first));
+			if (!region) {
+				fprintf(stderr, "engine: region %s missing\n",
+					clip_label(song.clips[(size_t)wants[(size_t)group.second[0]].index]));
+				continue;
+			}
+
+			bool split = false;
+			int earlier = group.second[0];
+			int later = group.second[0];
+			if (group.second.size() == 2) {
+				earlier = group.second[0];
+				later = group.second[1];
+				if (wants[(size_t)later].position < wants[(size_t)earlier].position) {
+					int swap = earlier;
+					earlier = later;
+					later = swap;
+				}
+				const Want& head = wants[(size_t)earlier];
+				const Want& tail = wants[(size_t)later];
+				split = head.routed && tail.routed && head.track == tail.track
+					&& samples_near(tail.offset, head.offset + head.length)
+					&& samples_near(tail.position, head.position + (ARDOUR::samplepos_t)head.length);
+			}
+
+			if (split) {
+				std::shared_ptr<ARDOUR::Playlist> playlist = region->playlist();
+				ARDOUR::samplepos_t begin = region->position().samples();
+				ARDOUR::samplepos_t end = begin + region->length().samples();
+				ARDOUR::samplepos_t cut = wants[(size_t)later].position;
+				bool inside = playlist && cut > begin && cut < end;
+				std::set<std::string> before;
+				if (inside) {
+					std::shared_ptr<ARDOUR::RegionList> listed = playlist->region_list();
+					if (listed) {
+						for (auto const& item : *listed) {
+							if (item)
+								before.insert(item->id().to_s());
+						}
+					}
+					playlist->split_region(region, Temporal::timepos_t(cut));
+				}
+				struct Born {
+					std::string id;
+					ARDOUR::samplepos_t position;
+				};
+				std::vector<Born> born;
+				if (inside) {
+					std::shared_ptr<ARDOUR::RegionList> listed = playlist->region_list();
+					if (listed) {
+						for (auto const& item : *listed) {
+							if (!item)
+								continue;
+							std::string id = item->id().to_s();
+							if (before.find(id) != before.end())
+								continue;
+							Born piece;
+							piece.id = id;
+							piece.position = item->position().samples();
+							born.push_back(piece);
+						}
+					}
+				}
+				if (born.size() == 2) {
+					if (born[1].position < born[0].position) {
+						Born swap = born[0];
+						born[0] = born[1];
+						born[1] = swap;
+					}
+					song.clips[(size_t)wants[(size_t)earlier].index].regionId.SetTo(born[0].id.c_str());
+					song.clips[(size_t)wants[(size_t)later].index].regionId.SetTo(born[1].id.c_str());
+					wants[(size_t)earlier].id = born[0].id;
+					wants[(size_t)later].id = born[1].id;
+					fprintf(stderr, "engine: region %s split at %lld\n",
+						clip_label(song.clips[(size_t)wants[(size_t)earlier].index]),
+						(long long)cut);
+				} else {
+					wants[(size_t)earlier].hold = true;
+					wants[(size_t)later].hold = true;
+					fprintf(stderr, "engine: region %s split missed\n",
+						clip_label(song.clips[(size_t)wants[(size_t)earlier].index]));
+				}
+				continue;
+			}
+
+			int keeper = group.second[0];
+			int64_t best = -1;
+			ARDOUR::samplepos_t rpos = region->position().samples();
+			ARDOUR::samplepos_t roff = region->start().samples();
+			for (size_t n = 0; n < group.second.size(); n++) {
+				int index = group.second[n];
+				const Want& want = wants[(size_t)index];
+				if (!want.routed)
+					continue;
+				int64_t score = 0;
+				int64_t dpos = (int64_t)want.position - (int64_t)rpos;
+				int64_t doff = (int64_t)want.offset - (int64_t)roff;
+				if (dpos < 0)
+					dpos = -dpos;
+				if (doff < 0)
+					doff = -doff;
+				score = dpos + doff;
+				if (best < 0 || score < best) {
+					best = score;
+					keeper = index;
+				}
+			}
+			for (size_t n = 0; n < group.second.size(); n++) {
+				int index = group.second[n];
+				if (index == keeper)
+					continue;
+				Want& want = wants[(size_t)index];
+				if (!want.routed)
+					continue;
+				std::shared_ptr<ARDOUR::Playlist> dest
+					= playlist_named(session, want.track);
+				std::shared_ptr<ARDOUR::Region> copy
+					= ARDOUR::RegionFactory::create(
+						std::static_pointer_cast<const ARDOUR::Region>(region),
+						true);
+				if (!dest || !copy) {
+					song.clips[(size_t)want.index].regionId.SetTo("");
+					want.id.clear();
+					want.routed = false;
+					fprintf(stderr, "engine: region %s copy missed\n",
+						clip_label(song.clips[(size_t)want.index]));
+					continue;
+				}
+				dest->add_region(copy, Temporal::timepos_t(want.position), 1, false);
+				std::string id = copy->id().to_s();
+				song.clips[(size_t)want.index].regionId.SetTo(id.c_str());
+				want.id = id;
+				fprintf(stderr, "engine: region %s copy\n",
+					clip_label(song.clips[(size_t)want.index]));
+			}
+		}
+
+		std::set<std::string> referenced;
+		for (size_t i = 0; i < song.clips.size(); i++) {
+			if (song.clips[i].regionId.Length() > 0)
+				referenced.insert(song.clips[i].regionId.String());
+		}
+
+		std::shared_ptr<ARDOUR::RouteList const> routes = session->get_routes();
+		if (routes) {
+			for (auto const& route : *routes) {
+				if (!route)
+					continue;
+				if (route->is_master() || route->is_auditioner() || route->is_monitor())
+					continue;
+				std::shared_ptr<ARDOUR::Track> track
+					= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+				if (!track || track->data_type() != ARDOUR::DataType::AUDIO)
+					continue;
+				std::shared_ptr<ARDOUR::Playlist> playlist = track->playlist();
+				if (!playlist)
+					continue;
+				std::shared_ptr<ARDOUR::RegionList> listed = playlist->region_list();
+				if (!listed)
+					continue;
+				std::vector<std::shared_ptr<ARDOUR::Region> > held;
+				for (auto const& region : *listed) {
+					if (region)
+						held.push_back(region);
+				}
+				for (size_t i = 0; i < held.size(); i++) {
+					std::shared_ptr<ARDOUR::Region> region = held[i];
+					if (!region || region->whole_file())
+						continue;
+					if (referenced.find(region->id().to_s()) != referenced.end())
+						continue;
+					std::string name = region->name();
+					playlist->remove_region(region);
+					fprintf(stderr, "engine: region %s remove\n", name.c_str());
+				}
+			}
+		}
+
+		std::set<std::string> shaped;
+		for (size_t i = 0; i < wants.size(); i++) {
+			Want& want = wants[i];
+			if (!want.routed || want.hold || want.id.empty())
+				continue;
+			if (!shaped.insert(want.id).second)
+				continue;
+			const Clip& clip = song.clips[(size_t)want.index];
+			want.id = clip.regionId.String();
+			if (want.id.empty())
+				continue;
+			std::shared_ptr<ARDOUR::Region> region
+				= ARDOUR::RegionFactory::region_by_id(PBD::ID(want.id));
+			if (!region) {
+				fprintf(stderr, "engine: region %s missing\n", clip_label(clip));
+				continue;
+			}
+			std::shared_ptr<ARDOUR::Playlist> dest = playlist_named(session, want.track);
+			if (!dest)
+				continue;
+			std::shared_ptr<ARDOUR::Playlist> home = region->playlist();
+			bool trackChange = false;
+			if (!home) {
+				dest->add_region(region, Temporal::timepos_t(want.position), 1, false);
+				trackChange = true;
+			} else if (home != dest) {
+				home->remove_region(region);
+				dest->add_region(region, Temporal::timepos_t(want.position), 1, false);
+				trackChange = true;
+			}
+
+			bool trimmed = false;
+			bool moved = false;
+			ARDOUR::samplecnt_t curLen = region->length().samples();
+			ARDOUR::samplepos_t curOff = region->start().samples();
+			ARDOUR::samplepos_t curPos = region->position().samples();
+			// Shorten first. set_start refuses when the new offset plus
+			// the old length runs past the source.
+			if (want.length < curLen && !samples_near((int64_t)want.length, (int64_t)curLen)) {
+				region->set_length(Temporal::timecnt_t((ARDOUR::samplepos_t)want.length));
+				trimmed = true;
+			}
+			if (!samples_near((int64_t)want.offset, (int64_t)curOff)) {
+				region->set_start(Temporal::timepos_t(want.offset));
+				trimmed = true;
+			}
+			curLen = region->length().samples();
+			if (!samples_near((int64_t)want.length, (int64_t)curLen)) {
+				region->set_length(Temporal::timecnt_t((ARDOUR::samplepos_t)want.length));
+				trimmed = true;
+			}
+			curPos = region->position().samples();
+			if (!samples_near((int64_t)want.position, (int64_t)curPos)) {
+				region->set_position(Temporal::timepos_t(want.position));
+				moved = true;
+			}
+			bool muteChange = region->muted() != want.muted;
+			if (muteChange)
+				region->set_muted(want.muted);
+
+			const char* name = clip_label(clip);
+			if (trackChange)
+				fprintf(stderr, "engine: region %s track %s\n", name, want.track.c_str());
+			if (moved) {
+				fprintf(stderr, "engine: region %s move %lld\n", name,
+					(long long)region->position().samples());
+			}
+			if (trimmed)
+				fprintf(stderr, "engine: region %s trim\n", name);
+			if (muteChange) {
+				fprintf(stderr, "engine: region %s %s\n", name,
+					want.muted ? "mute" : "unmute");
+			}
+
+			std::shared_ptr<ARDOUR::AudioRegion> audio
+				= std::dynamic_pointer_cast<ARDOUR::AudioRegion>(region);
+			if (!audio)
+				continue;
+			float wantScale = clip.scaleAmplitude;
+			float curScale = audio->scale_amplitude();
+			if (fabsf(wantScale - curScale) > 0.0001f) {
+				audio->set_scale_amplitude(wantScale);
+				float kept = audio->scale_amplitude();
+				float db = accurate_coefficient_to_dB(fabsf(kept));
+				fprintf(stderr, "engine: region %s gain %.3f (%+.1f dB)\n",
+					name, kept, db);
+			}
+			if (clip.fadeIn && audio->fade_in_length().samples() < 1)
+				audio->set_default_fade_in();
+			if (audio->fade_in_active() != clip.fadeIn) {
+				audio->set_fade_in_active(clip.fadeIn);
+				fprintf(stderr, "engine: region %s fade-in %s\n", name,
+					clip.fadeIn ? "on" : "off");
+			}
+			if (clip.fadeOut && audio->fade_out_length().samples() < 1)
+				audio->set_default_fade_out();
+			if (audio->fade_out_active() != clip.fadeOut) {
+				audio->set_fade_out_active(clip.fadeOut);
+				fprintf(stderr, "engine: region %s fade-out %s\n", name,
+					clip.fadeOut ? "on" : "off");
+			}
+		}
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: arrange sync failed %s\n", error.what());
+	} catch (...) {
+		fprintf(stderr, "engine: arrange sync failed\n");
+	}
+}
+
+bool
+engine_normalize_region(const char* id, float* scale_out)
+{
+	if (id == NULL || id[0] == '\0' || scale_out == NULL || !engine_ok())
+		return false;
+	ensure_pool();
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL)
+			return false;
+	}
+	try {
+		std::shared_ptr<ARDOUR::Region> region
+			= ARDOUR::RegionFactory::region_by_id(PBD::ID(id));
+		std::shared_ptr<ARDOUR::AudioRegion> audio
+			= std::dynamic_pointer_cast<ARDOUR::AudioRegion>(region);
+		if (!audio)
+			return false;
+		double peak = audio->maximum_amplitude(NULL);
+		if (peak < 0.0000001)
+			return false;
+		audio->normalize((float)peak, 0.f);
+		*scale_out = audio->scale_amplitude();
+		fprintf(stderr, "engine: region %s normalize %.3f\n",
+			audio->name().c_str(), *scale_out);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: normalize failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: normalize failed\n");
+		return false;
+	}
+}
