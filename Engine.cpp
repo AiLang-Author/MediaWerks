@@ -35,6 +35,7 @@
 #include "ardour/file_source.h"
 #include "ardour/filename_extensions.h"
 #include "ardour/gain_control.h"
+#include "ardour/import_status.h"
 #include "ardour/io.h"
 #include "ardour/location.h"
 #include "ardour/audio_buffer.h"
@@ -2816,6 +2817,273 @@ engine_normalize_region(const char* id, float* scale_out)
 		return false;
 	} catch (...) {
 		fprintf(stderr, "engine: normalize failed\n");
+		return false;
+	}
+}
+
+static bool
+midi_file_path(const char* path)
+{
+	if (path == NULL)
+		return false;
+	size_t n = strlen(path);
+	if (n >= 5) {
+		const char* tail = path + n - 5;
+		if ((tail[0] == '.' )
+			&& (tail[1] == 'm' || tail[1] == 'M')
+			&& (tail[2] == 'i' || tail[2] == 'I')
+			&& (tail[3] == 'd' || tail[3] == 'D')
+			&& (tail[4] == 'i' || tail[4] == 'I'))
+			return true;
+	}
+	if (n >= 4) {
+		const char* tail = path + n - 4;
+		if ((tail[0] == '.')
+			&& (tail[1] == 'm' || tail[1] == 'M')
+			&& (tail[2] == 'i' || tail[2] == 'I')
+			&& (tail[3] == 'd' || tail[3] == 'D'))
+			return true;
+	}
+	return false;
+}
+
+static std::string
+import_leaf(const char* path)
+{
+	std::string leaf = path != NULL ? path : "";
+	size_t slash = leaf.find_last_of('/');
+	if (slash != std::string::npos)
+		leaf = leaf.substr(slash + 1);
+	size_t dot = leaf.find_last_of('.');
+	if (dot != std::string::npos && dot > 0)
+		leaf = leaf.substr(0, dot);
+	if (leaf.empty())
+		leaf = "audio";
+	return leaf;
+}
+
+static void
+fill_placement(const std::shared_ptr<ARDOUR::Region>& region, EnginePlacement* out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!region)
+		return;
+	copy_text(out->id, sizeof(out->id), region->id().to_s());
+	copy_text(out->name, sizeof(out->name), region->name());
+	ARDOUR::samplecnt_t length = region->length().samples();
+	ARDOUR::samplepos_t offset = region->start().samples();
+	out->length_beats = samples_to_beats((double)length);
+	if (out->length_beats < 0.01)
+		out->length_beats = 0.01;
+	ARDOUR::samplecnt_t sourceLength = offset + length;
+	const ARDOUR::SourceList& sources = region->sources();
+	int channels = (int)sources.size();
+	if (channels < 1)
+		channels = 1;
+	if (channels > 2)
+		channels = 2;
+	out->channels = channels;
+	for (int c = 0; c < channels; c++) {
+		if ((size_t)c >= sources.size() || !sources[(size_t)c])
+			continue;
+		std::shared_ptr<ARDOUR::AudioSource> audio
+			= std::dynamic_pointer_cast<ARDOUR::AudioSource>(sources[(size_t)c]);
+		if (audio && audio->readable_length_samples() > sourceLength)
+			sourceLength = audio->readable_length_samples();
+		std::shared_ptr<ARDOUR::FileSource> file
+			= std::dynamic_pointer_cast<ARDOUR::FileSource>(sources[(size_t)c]);
+		if (file)
+			copy_text(out->path[c], sizeof(out->path[c]), file->path());
+	}
+	out->source_beats = samples_to_beats((double)sourceLength);
+	if (out->source_beats < out->length_beats)
+		out->source_beats = out->length_beats;
+}
+
+bool
+engine_import_file(const char* path, const char* track, double beat,
+	EnginePlacement* out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	if (path == NULL || path[0] == '\0' || track == NULL || track[0] == '\0'
+		|| out == NULL || !engine_ok()) {
+		fprintf(stderr, "engine: import refused\n");
+		return false;
+	}
+	if (midi_file_path(path)) {
+		fprintf(stderr, "engine: import refused, midi\n");
+		return false;
+	}
+	ensure_pool();
+	ARDOUR::Session* session = NULL;
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL) {
+			fprintf(stderr, "engine: import refused\n");
+			return false;
+		}
+		session = gSession;
+	}
+	try {
+		std::shared_ptr<ARDOUR::Playlist> playlist = playlist_named(session, track);
+		if (!playlist) {
+			fprintf(stderr, "engine: import refused %s\n", track);
+			return false;
+		}
+		Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+		if (!map) {
+			fprintf(stderr, "engine: import failed %s\n", path);
+			return false;
+		}
+		if (beat < 0)
+			beat = 0;
+		ARDOUR::samplepos_t position = beat_samples(map, beat);
+
+		std::set<std::string> before;
+		std::shared_ptr<ARDOUR::RegionList> listed = playlist->region_list();
+		if (listed) {
+			for (auto const& item : *listed) {
+				if (item)
+					before.insert(item->id().to_s());
+			}
+		}
+
+		ARDOUR::ImportStatus status;
+		status.paths.push_back(path);
+		status.quality = ARDOUR::SrcBest;
+		status.freeze = false;
+		status.replace_existing_source = false;
+		status.split_midi_channels = false;
+		status.import_markers = false;
+		status.midi_track_name_source = ARDOUR::SMFTrackName;
+		status.all_done = false;
+		status.current = 0;
+		status.total = 1;
+		session->import_files(status);
+		if (status.cancel || status.sources.empty()) {
+			fprintf(stderr, "engine: import failed %s\n", path);
+			return false;
+		}
+
+		ARDOUR::SourceList sources;
+		for (auto const& source : status.sources) {
+			if (!source || source->empty())
+				continue;
+			if (source->type() != ARDOUR::DataType::AUDIO)
+				continue;
+			sources.push_back(source);
+		}
+		if (sources.empty()) {
+			fprintf(stderr, "engine: import failed %s\n", path);
+			return false;
+		}
+
+		std::string regionName = import_leaf(path);
+		int bump = 1;
+		while (ARDOUR::RegionFactory::region_by_name(regionName)) {
+			regionName = import_leaf(path) + "." + std::to_string(bump);
+			bump++;
+		}
+
+		PBD::PropertyList plist;
+		plist.add(ARDOUR::Properties::start, Temporal::timepos_t(Temporal::AudioTime));
+		plist.add(ARDOUR::Properties::length, sources[0]->length());
+		plist.add(ARDOUR::Properties::name, regionName);
+		plist.add(ARDOUR::Properties::layer, 0);
+		plist.add(ARDOUR::Properties::whole_file, true);
+		plist.add(ARDOUR::Properties::external, true);
+		plist.add(ARDOUR::Properties::opaque, true);
+		std::shared_ptr<ARDOUR::Region> whole
+			= ARDOUR::RegionFactory::create(sources, plist);
+		if (!whole) {
+			fprintf(stderr, "engine: import failed %s\n", path);
+			return false;
+		}
+		playlist->add_region(whole, Temporal::timepos_t(position), 1, false);
+
+		std::shared_ptr<ARDOUR::Region> placed;
+		listed = playlist->region_list();
+		if (listed) {
+			for (auto const& item : *listed) {
+				if (!item || item->whole_file())
+					continue;
+				if (before.find(item->id().to_s()) != before.end())
+					continue;
+				placed = item;
+			}
+		}
+		if (!placed) {
+			fprintf(stderr, "engine: import missed %s\n", path);
+			return false;
+		}
+		fill_placement(placed, out);
+		fprintf(stderr, "engine: import %s %s %s\n",
+			out->name, track, out->id);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: import failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: import failed\n");
+		return false;
+	}
+}
+
+bool
+engine_combine_regions(const char* id_a, const char* id_b, EnginePlacement* out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	if (id_a == NULL || id_a[0] == '\0' || id_b == NULL || id_b[0] == '\0'
+		|| out == NULL || !engine_ok()) {
+		fprintf(stderr, "engine: combine refused\n");
+		return false;
+	}
+	ensure_pool();
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL) {
+			fprintf(stderr, "engine: combine refused\n");
+			return false;
+		}
+	}
+	try {
+		std::shared_ptr<ARDOUR::Region> a
+			= ARDOUR::RegionFactory::region_by_id(PBD::ID(id_a));
+		std::shared_ptr<ARDOUR::Region> b
+			= ARDOUR::RegionFactory::region_by_id(PBD::ID(id_b));
+		std::shared_ptr<ARDOUR::Playlist> playlist = a ? a->playlist()
+			: std::shared_ptr<ARDOUR::Playlist>();
+		if (!a || !b || !playlist || b->playlist() != playlist
+			|| playlist->data_type() != ARDOUR::DataType::AUDIO) {
+			fprintf(stderr, "engine: combine refused\n");
+			return false;
+		}
+		ARDOUR::RegionList list;
+		list.push_back(a);
+		list.push_back(b);
+		// combine bounces on this thread. Region math calls TempoMap::use(),
+		// which asserts unless this thread has fetched the map.
+		Temporal::TempoMap::fetch();
+		std::shared_ptr<ARDOUR::Region> born = playlist->combine(list,
+			std::shared_ptr<ARDOUR::Track>());
+		if (!born) {
+			fprintf(stderr, "engine: combine failed\n");
+			return false;
+		}
+		fill_placement(born, out);
+		const char* source = out->path[0][0] != '\0' ? out->path[0] : born->name().c_str();
+		if (!born->sources().empty() && born->sources()[0])
+			source = born->sources()[0]->name().c_str();
+		fprintf(stderr, "engine: combine %s source %s\n",
+			born->name().c_str(), source);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: combine failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: combine failed\n");
 		return false;
 	}
 }
