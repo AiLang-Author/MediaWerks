@@ -14,6 +14,7 @@
 #include <Screen.h>
 #include <cmath>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -586,24 +587,13 @@ MainWindow::HandleMenuAction(const char* action)
 		int index = fSong.selectedTrack;
 		if (index < 0 || index >= (int)fSong.tracks.size())
 			return;
-		PushUndo();
-		for (int i = (int)fSong.clips.size() - 1; i >= 0; i--) {
-			if (fSong.clips[i].track == index)
-				fSong.clips.erase(fSong.clips.begin() + i);
-			else if (fSong.clips[i].track > index)
-				fSong.clips[i].track--;
-		}
-		for (int i = (int)fSong.notes.size() - 1; i >= 0; i--) {
-			if (fSong.notes[i].track == index)
-				fSong.notes.erase(fSong.notes.begin() + i);
-			else if (fSong.notes[i].track > index)
-				fSong.notes[i].track--;
-		}
-		fSong.tracks.erase(fSong.tracks.begin() + index);
-		if (fSong.selectedTrack >= (int)fSong.tracks.size())
-			fSong.selectedTrack = (int)fSong.tracks.size() - 1;
-		fSong.selectedClip = -1;
-		CommitEdit();
+		if (fPlaying)
+			Stop();
+		BString name = fSong.tracks[(size_t)index].name;
+		if (!engine_remove_route(name.String()))
+			return;
+		LoadArrangement();
+		InvalidateSong();
 		return;
 	}
 	float height = 0;
@@ -2402,6 +2392,34 @@ MainWindow::MessageReceived(BMessage* message)
 			InvalidateSong();
 			break;
 		}
+		case kMsgSetFader:
+		{
+			const char* name = message->FindString("name");
+			if (name == NULL || name[0] == '\0') {
+				int index = fSong.selectedTrack;
+				if (index < 0 || index >= (int)fSong.tracks.size())
+					break;
+				name = fSong.tracks[(size_t)index].name.String();
+			}
+			float pos = 0.5f;
+			if (message->FindFloat("pos", &pos) != B_OK) {
+				const char* text = message->FindString("pos");
+				if (text != NULL && text[0] != '\0')
+					pos = strtof(text, NULL);
+			}
+			float kept = engine_set_gain(name, pos);
+			for (size_t i = 0; i < fSong.tracks.size(); i++) {
+				if (fSong.tracks[i].name == name) {
+					fSong.tracks[i].fader = kept;
+					break;
+				}
+			}
+			if (fSong.master.name == name)
+				fSong.master.fader = kept;
+			NoteDirty();
+			InvalidateSong();
+			break;
+		}
 		case kMsgAddRouteResult:
 		{
 			int32 type = 0;
@@ -3636,7 +3654,7 @@ MainWindow::LoadArrangement()
 		engine_output_label(track.name.String(), wired, (int)sizeof(wired));
 		if (wired[0] != '\0')
 			track.output = wired;
-		track.bus = false;
+		track.bus = info.bus != 0;
 		if (track.channels == 2)
 			stereo = true;
 		for (int slot = 0; slot < 4; slot++) {
@@ -3810,70 +3828,30 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		count = 32;
 	if (name == NULL || name[0] == '\0')
 		name = "Audio";
-	if (!fSuspendUndo)
-		PushUndo();
-	int index = (int)fSong.tracks.size();
-	int selected = fSong.selectedTrack;
-	if (position == 0)
-		index = 0;
-	else if (position == 1)
-		index = selected < 0 ? 0 : selected;
-	else if (position == 2)
-		index = selected < 0 ? (int)fSong.tracks.size() : selected + 1;
-	if (index < 0)
-		index = 0;
-	if (index > (int)fSong.tracks.size())
-		index = (int)fSong.tracks.size();
-
-	for (size_t i = 0; i < fSong.clips.size(); i++) {
-		if (fSong.clips[i].track >= index)
-			fSong.clips[i].track += count;
+	bool wantInstrument = instrument != NULL && instrument[0] != '\0'
+		&& strcmp(instrument, "None") != 0;
+	if (type == 1 || type == 3 || wantInstrument) {
+		fprintf(stderr, "engine: route refused, midi\n");
+		return;
 	}
-
-	const rgb_color colors[] = {
-		ui_rgb(70, 130, 180), ui_rgb(180, 90, 70), ui_rgb(90, 160, 90),
-		ui_rgb(160, 120, 60)
-	};
-	bool midi = type == 1 || type == 3;
-	if (midi)
-		channels = 0;
-	else if (channels < 1)
+	if (type != 0 && type != 2) {
+		fprintf(stderr, "engine: route refused\n");
+		return;
+	}
+	if (channels < 1)
 		channels = 2;
 	else if (channels > 2)
 		channels = 2;
-	bool useInstrument = midi && instrument != NULL && instrument[0] != '\0'
-		&& strcmp(instrument, "None") != 0;
-	for (int n = 0; n < count; n++) {
-		Track track;
-		BString label(name);
-		int32 token = label.FindFirst("%n");
-		if (token >= 0) {
-			BString number;
-			number << (n + 1);
-			label.ReplaceFirst("%n", number.String());
-		} else if (count > 1) {
-			label << " " << (n + 1);
-		}
-		track.name = label;
-		track.color = colors[(fSong.tracks.size()) % 4];
-		track.fader = 0.75f;
-		track.pan = 0;
-		track.mute = false;
-		track.solo = false;
-		track.rec = false;
-		track.input = false;
-		track.midi = midi;
-		track.channels = channels;
-		for (int slot = 0; slot < 4; slot++) {
-			for (int knob = 0; knob < 3; knob++)
-				track.knob[slot][knob] = 0.5f;
-		}
-		if (useInstrument)
-			track.insert[0] = instrument;
-		fSong.tracks.insert(fSong.tracks.begin() + index + n, track);
-	}
-	fSong.selectedTrack = index;
-	NoteDirty();
+	if (fPlaying)
+		Stop();
+	const char* relative = NULL;
+	if (fSong.selectedTrack >= 0
+		&& fSong.selectedTrack < (int)fSong.tracks.size())
+		relative = fSong.tracks[(size_t)fSong.selectedTrack].name.String();
+	if (!engine_add_audio_route(name, channels, count, type == 2 ? 1 : 0,
+		position, relative))
+		return;
+	LoadArrangement();
 	InvalidateSong();
 }
 
