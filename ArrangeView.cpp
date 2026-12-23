@@ -1,0 +1,733 @@
+#include "ArrangeView.h"
+
+#include <Bitmap.h>
+#include <Window.h>
+#include <cmath>
+#include <stdio.h>
+#include <vector>
+
+#include "Peaks.h"
+#include "Ui.h"
+#include "WaveDraw.h"
+
+ArrangeView::ArrangeView(Studio* studio)
+	:
+	BView(BRect(0, 0, 10, 10), "arrange", B_FOLLOW_NONE,
+		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+	fStudio(studio),
+	fDraw(this),
+	fBuffer(NULL),
+	fBufferView(NULL)
+{
+	// No server erase before Draw. The offscreen blit covers the update.
+	SetViewColor(B_TRANSPARENT_COLOR);
+}
+
+ArrangeView::~ArrangeView()
+{
+	delete fBuffer;
+	fBuffer = NULL;
+	fBufferView = NULL;
+}
+
+bool
+ArrangeView::PrepareBuffer(BRect bounds)
+{
+	float width = bounds.Width();
+	float height = bounds.Height();
+	if (width < 2 || height < 2)
+		return false;
+	if (fBuffer != NULL && fBufferView != NULL && fBuffer->IsValid()
+		&& fabsf(fBuffer->Bounds().Width() - width) < 1.f
+		&& fabsf(fBuffer->Bounds().Height() - height) < 1.f)
+		return true;
+	delete fBuffer;
+	fBuffer = NULL;
+	fBufferView = NULL;
+	fBuffer = new BBitmap(BRect(0, 0, width, height), B_RGB32, true);
+	if (fBuffer == NULL || fBuffer->InitCheck() != B_OK || !fBuffer->IsValid()) {
+		delete fBuffer;
+		fBuffer = NULL;
+		return false;
+	}
+	fBufferView = new BView(fBuffer->Bounds(), "arrange-buf", B_FOLLOW_NONE, 0);
+	fBuffer->AddChild(fBufferView);
+	return true;
+}
+
+float
+ArrangeView::ContentWidth() const
+{
+	const Song& song = fStudio->GetSong();
+	return song.SongBeats() * song.beatWidth + 64.f;
+}
+
+float
+ArrangeView::MaxScroll() const
+{
+	float extra = ContentWidth() - Bounds().Width();
+	return extra > 0 ? extra : 0;
+}
+
+BRect
+ArrangeView::Scrollbar() const
+{
+	return BRect(0, Bounds().Height() - 12, Bounds().Width(), Bounds().Height());
+}
+
+float
+ArrangeView::ThumbWidth() const
+{
+	float content = ContentWidth();
+	float viewW = Bounds().Width();
+	if (content < 1)
+		return viewW;
+	float thumb = viewW * (viewW / content);
+	if (thumb < 28)
+		thumb = 28;
+	if (thumb > viewW)
+		thumb = viewW;
+	return thumb;
+}
+
+float
+ArrangeView::BeatToX(float beat) const
+{
+	const Song& song = fStudio->GetSong();
+	return beat * song.beatWidth - fStudio->ScrollX();
+}
+
+float
+ArrangeView::XToBeat(float x) const
+{
+	const Song& song = fStudio->GetSong();
+	if (song.beatWidth < 1)
+		return 0;
+	return (x + fStudio->ScrollX()) / song.beatWidth;
+}
+
+Hit
+ArrangeView::HitAt(BPoint where) const
+{
+	Hit hit;
+	if (!Bounds().Contains(where) || Scrollbar().Contains(where))
+		return hit;
+	const Song& song = fStudio->GetSong();
+	hit.area = kHitArrange;
+	hit.track = song.TrackAt(where.y);
+	hit.beat = XToBeat(where.x);
+	return hit;
+}
+
+void
+ArrangeView::DrawWave(const Clip& clip, BRect body)
+{
+	if (fDraw == NULL || !body.IsValid() || clip.peakId < 0)
+		return;
+	int stored = peaks_channels(clip.peakId);
+	const float* mn = peaks_min(clip.peakId);
+	const float* mx = peaks_max(clip.peakId);
+	int columns = peaks_columns(clip.peakId);
+	int spc = peaks_samples_per_column(clip.peakId);
+	int rate = peaks_sample_rate(clip.peakId);
+	if (mn == NULL || mx == NULL || stored < 1 || columns < 1 || spc < 1
+		|| rate < 1)
+		return;
+	int channels = stored > 1 ? 2 : 1;
+
+	const Song& song = fStudio->GetSong();
+	float bpm = song.bpm > 1.f ? song.bpm : 120.f;
+	float beatWidth = song.beatWidth > 1.f ? song.beatWidth : 1.f;
+	double samplesPerBeat = (double)rate * 60.0 / (double)bpm;
+	float waveBeats = clip.waveBeats > 0 ? clip.waveBeats : clip.lengthBeats;
+
+	int x0 = (int)floorf(body.left);
+	int x1 = (int)ceilf(body.right);
+	if (x0 < 0)
+		x0 = 0;
+	int viewRight = (int)Bounds().Width();
+	if (x1 > viewRight)
+		x1 = viewRight;
+	int npx = x1 - x0;
+	if (npx <= 0)
+		return;
+	if (npx > 8192)
+		npx = 8192;
+
+	std::vector<float> pmin((size_t)npx * (size_t)channels, 1.f);
+	std::vector<float> pmax((size_t)npx * (size_t)channels, -1.f);
+	for (int i = 0; i < npx; i++) {
+		float beat = XToBeat((float)x0 + (float)i + 0.5f);
+		float local = beat - clip.startBeat;
+		if (local < 0.f || local >= waveBeats)
+			continue;
+		double source = (double)clip.offsetBeats + (double)local;
+		if (clip.sourceBeats > 0
+			&& (source < 0 || source >= (double)clip.sourceBeats))
+			continue;
+		double sample = source * samplesPerBeat;
+		double sampleEnd = sample + samplesPerBeat / (double)beatWidth;
+		int c0 = (int)(sample / (double)spc);
+		int c1 = (int)(sampleEnd / (double)spc);
+		if (c0 < 0)
+			c0 = 0;
+		if (c1 < c0)
+			c1 = c0;
+		if (c0 >= columns)
+			continue;
+		if (c1 >= columns)
+			c1 = columns - 1;
+		for (int c = 0; c < channels; c++) {
+			float lo = 1.f;
+			float hi = -1.f;
+			for (int k = c0; k <= c1; k++) {
+				size_t at = (size_t)k * (size_t)stored + (size_t)c;
+				float a = mn[at];
+				float b = mx[at];
+				if (a < lo)
+					lo = a;
+				if (b > hi)
+					hi = b;
+			}
+			pmin[(size_t)i * (size_t)channels + (size_t)c] = lo;
+			pmax[(size_t)i * (size_t)channels + (size_t)c] = hi;
+		}
+	}
+
+	WavePalette pal;
+	pal.body = clip.color;
+	pal.border = clip.color;
+	pal.wave = ui_mix(clip.color, 255, 0.62f);
+	pal.mid = ui_mix(clip.color, 0, 0.55f);
+	pal.hot = ui_rgb(245, 205, 90);
+	if (clip.muted)
+		pal.wave = ui_mix(pal.wave, 40, 0.65f);
+
+	float laneH = body.Height() / (float)channels;
+	if (laneH < 2.f)
+		laneH = 2.f;
+	fDraw->PushState();
+	fDraw->ClipToRect(body);
+	for (int c = 0; c < channels; c++) {
+		WaveLane lane;
+		lane.y0 = body.top + (float)c * laneH;
+		lane.h = laneH - 1.f;
+		if (lane.h < 2.f)
+			lane.h = 2.f;
+		lane.vzoom = 1.f;
+		lane.gain = 0.92f;
+		WaveDrawMidLine(fDraw, lane, (float)x0, (float)(x0 + npx), pal);
+		WaveDrawPeaks(fDraw, lane, (float)x0, npx, &pmin[(size_t)c],
+			&pmax[(size_t)c], channels, pal);
+	}
+	fDraw->PopState();
+}
+
+void
+ArrangeView::DrawClip(const Clip& clip, int index)
+{
+	const Song& song = fStudio->GetSong();
+	float x0 = BeatToX(clip.startBeat);
+	float x1 = BeatToX(clip.startBeat + clip.lengthBeats);
+	float y0 = song.rulerHeight + clip.track * song.trackHeight + 3;
+	float y1 = y0 + song.trackHeight - 7;
+	if (x1 < 0 || x0 > Bounds().Width() || y1 < 0)
+		return;
+
+	rgb_color color = clip.color;
+	if (clip.muted)
+		color = ui_mix(clip.color, 20, 0.62f);
+	BRect rect(x0, y0, x1, y1);
+	BRect title(rect.left, rect.top, rect.right, rect.top + 14);
+	ui_fill(fDraw, rect, ui_mix(color, 18, 0.42f));
+	ui_fill(fDraw, title, color);
+
+	fDraw->PushState();
+	fDraw->ClipToRect(title.InsetByCopy(3, 0));
+	ui_text(fDraw, BPoint(title.left + 4, title.top + 11), clip.name.String(),
+		ui_rgb(255, 255, 255), 11);
+	fDraw->PopState();
+	if (clip.muted) {
+		fDraw->SetHighColor(ui_rgb(20, 20, 24));
+		float midY = title.top + 7;
+		fDraw->StrokeLine(BPoint(title.left + 3, midY), BPoint(title.right - 3, midY));
+	}
+
+	BRect body(rect.left + 1, title.bottom + 1, rect.right - 1, rect.bottom - 1);
+	if (clip.audio && clip.peakId >= 0)
+		DrawWave(clip, body);
+	else {
+		fDraw->PushState();
+		fDraw->ClipToRect(body);
+		fDraw->SetHighColor(ui_mix(color, 245, 0.35f));
+		if (clip.audio && clip.sourceBeats > 0) {
+			float mid = (body.top + body.bottom) / 2.f;
+			fDraw->StrokeLine(BPoint(body.left, mid), BPoint(body.right, mid));
+		} else if (clip.audio) {
+			float mid = (body.top + body.bottom) / 2;
+			float amp = (body.Height() - 2) / 2;
+			for (int x = (int)body.left; x < (int)body.right; x += 2) {
+				int n = (index * 1103515245 + x * 12345) & 0x7fffffff;
+				float h = (n % 100) / 100.f * amp;
+				fDraw->StrokeLine(BPoint(x, mid - h), BPoint(x, mid + h));
+			}
+		} else {
+			for (int i = 0; i < 6; i++) {
+				float y = body.top + 3 + (i % 4) * 4;
+				float x = body.left + 4 + i * 14;
+				if (x > body.right - 8)
+					break;
+				fDraw->StrokeLine(BPoint(x, y), BPoint(x + 10, y));
+			}
+		}
+		fDraw->PopState();
+	}
+
+	if (index == song.selectedClip) {
+		fDraw->SetHighColor(ui_rgb(255, 255, 255));
+		fDraw->SetPenSize(2);
+		fDraw->StrokeRect(rect);
+		fDraw->SetPenSize(1);
+		fDraw->StrokeLine(BPoint(rect.left + 3, rect.top + 16),
+			BPoint(rect.left + 3, rect.bottom - 3));
+		fDraw->StrokeLine(BPoint(rect.right - 3, rect.top + 16),
+			BPoint(rect.right - 3, rect.bottom - 3));
+	}
+}
+
+void
+ArrangeView::Draw(BRect updateRect)
+{
+	BRect bounds = Bounds();
+	if (PrepareBuffer(bounds) && fBuffer->Lock()) {
+		fDraw = fBufferView;
+		PaintArrange();
+		fBufferView->Sync();
+		fBuffer->Unlock();
+		fDraw = this;
+		if (!updateRect.IsValid())
+			updateRect = bounds;
+		DrawBitmap(fBuffer, updateRect, updateRect);
+		return;
+	}
+	fDraw = this;
+	PaintArrange();
+}
+
+void
+ArrangeView::PaintArrange()
+{
+	const Song& song = fStudio->GetSong();
+	const Drag& drag = fStudio->GetDrag();
+	BRect bounds = Bounds();
+	ui_fill(fDraw, bounds, ui_app());
+
+	float laneTop = song.rulerHeight;
+	float laneBottom = Scrollbar().top - 1;
+	for (int i = 0; i < (int)song.tracks.size(); i++) {
+		float y = laneTop + i * song.trackHeight;
+		if (y > laneBottom)
+			break;
+		BRect lane(0, y, bounds.Width(), y + song.trackHeight - 1);
+		if (lane.bottom > laneBottom)
+			lane.bottom = laneBottom;
+		rgb_color fill = (i % 2) ? ui_lane_alt() : ui_lane();
+		if (i == song.selectedTrack)
+			fill = ui_mix(fill, 255, 0.06f);
+		ui_fill(fDraw, lane, fill);
+		int guides = song.tracks[i].channels;
+		if (guides == 1 || guides == 2) {
+			float top = y + 4;
+			float bottom = lane.bottom - 4;
+			float band = (bottom - top) / (float)guides;
+			fDraw->SetHighColor(ui_rgb(48, 48, 56));
+			for (int g = 0; g < guides; g++) {
+				float mid = top + ((float)g + 0.5f) * band;
+				fDraw->StrokeLine(BPoint(0, mid), BPoint(bounds.Width(), mid));
+			}
+		}
+		fDraw->SetHighColor(ui_line());
+		fDraw->StrokeLine(BPoint(0, lane.bottom), BPoint(bounds.Width(), lane.bottom));
+	}
+
+	ui_fill(fDraw, BRect(0, 0, bounds.Width(), laneTop - 1), ui_chrome());
+
+	float songBeats = song.SongBeats() + song.beatsPerBar;
+	fDraw->SetFontSize(10);
+	for (float beat = 0; beat <= songBeats; beat += 1) {
+		float x = BeatToX(beat);
+		if (x < -2 || x > bounds.Width() + 2)
+			continue;
+		bool bar = ((int)beat % song.beatsPerBar) == 0;
+		fDraw->SetHighColor(bar ? ui_rgb(78, 78, 88) : ui_rgb(44, 44, 50));
+		fDraw->StrokeLine(BPoint(x, laneTop), BPoint(x, laneBottom));
+		if (bar) {
+			char label[16];
+			snprintf(label, sizeof(label), "%d",
+				(int)(beat / song.beatsPerBar) + 1);
+			ui_text(fDraw, BPoint(x + 3, 12), label, ui_dim(), 10);
+		}
+	}
+
+	if (song.loop) {
+		float x0 = BeatToX(song.loopStart);
+		float x1 = BeatToX(song.loopEnd);
+		ui_fill(fDraw, BRect(x0, 0, x1, 3), ui_accent());
+	}
+
+	for (size_t i = 0; i < song.sections.size(); i++) {
+		const Section& section = song.sections[i];
+		float x0 = BeatToX(section.startBeat);
+		float x1 = BeatToX(section.startBeat + section.lengthBeats);
+		BRect rect(x0 + 1, 16, x1 - 2, laneTop - 3);
+		if (rect.right < 0 || rect.left > bounds.Width())
+			continue;
+		fDraw->SetHighColor(section.color);
+		fDraw->FillRoundRect(rect, 3, 3);
+		fDraw->PushState();
+		fDraw->ClipToRect(rect.InsetByCopy(4, 0));
+		ui_text(fDraw, BPoint(rect.left + 5, rect.top + 12), section.name.String(),
+			ui_rgb(255, 255, 255), 11);
+		fDraw->PopState();
+	}
+
+	float rangeX0 = 0;
+	float rangeX1 = 0;
+	bool showRange = song.rangeOn;
+	if (showRange) {
+		float a = song.rangeStart;
+		float b = song.rangeEnd;
+		if (b < a) {
+			float swap = a;
+			a = b;
+			b = swap;
+		}
+		rangeX0 = BeatToX(a);
+		rangeX1 = BeatToX(b);
+		if (rangeX1 - rangeX0 < 2) {
+			rangeX0 -= 1;
+			rangeX1 += 1;
+		}
+		ui_fill(fDraw, BRect(rangeX0, laneTop, rangeX1, laneBottom),
+			ui_rgb(40, 70, 100));
+	}
+
+	for (size_t i = 0; i < song.clips.size(); i++)
+		DrawClip(song.clips[i], (int)i);
+
+	if (showRange) {
+		fDraw->SetHighColor(ui_accent());
+		fDraw->StrokeLine(BPoint(rangeX0, laneTop), BPoint(rangeX0, laneBottom));
+		fDraw->StrokeLine(BPoint(rangeX1, laneTop), BPoint(rangeX1, laneBottom));
+	}
+
+	if (drag.moved && drag.kind == kDragInstrument && drag.hover.track >= 0
+		&& (drag.hover.area == kHitArrange || drag.hover.area == kHitTrack)) {
+		float y = laneTop + drag.hover.track * song.trackHeight + 2;
+		fDraw->SetHighColor(ui_accent());
+		fDraw->SetPenSize(2);
+		fDraw->StrokeRect(BRect(0, y, bounds.Width(), y + song.trackHeight - 6));
+		fDraw->SetPenSize(1);
+	}
+
+	if (drag.moved && drag.kind == kDragFile && drag.hover.area == kHitArrange
+		&& drag.hover.track >= 0) {
+		float beat = song.Snap(drag.hover.beat);
+		float x = BeatToX(beat);
+		float y = laneTop + drag.hover.track * song.trackHeight + 3;
+		BRect ghost(x, y, x + 8 * song.beatWidth, y + song.trackHeight - 7);
+		fDraw->SetHighColor(ui_rgb(210, 210, 220));
+		fDraw->SetPenSize(2);
+		fDraw->StrokeRect(ghost);
+		fDraw->SetPenSize(1);
+	}
+
+	float head = BeatToX(song.playhead);
+	if (head >= 0 && head <= bounds.Width()) {
+		fDraw->SetHighColor(ui_playhead());
+		fDraw->StrokeLine(BPoint(head, 0), BPoint(head, laneBottom));
+		fDraw->FillTriangle(BPoint(head - 5, 0), BPoint(head + 5, 0),
+			BPoint(head, 8));
+	}
+
+	float cut = BeatToX(song.cutBeat);
+	if (cut >= -40 && cut <= bounds.Width() + 8) {
+		fDraw->SetHighColor(ui_rgb(245, 245, 248));
+		fDraw->SetPenSize(2);
+		fDraw->StrokeLine(BPoint(cut, 0), BPoint(cut, laneBottom));
+		fDraw->SetPenSize(1);
+		BRect flag(cut + 2, 1, cut + 30, 13);
+		ui_fill(fDraw, flag, ui_rgb(245, 245, 248));
+		ui_text(fDraw, BPoint(flag.left + 3, 11), "Cut", ui_rgb(20, 20, 24), 10);
+	}
+
+	BRect bar = Scrollbar();
+	ui_fill(fDraw, bar, ui_rgb(18, 18, 20));
+	float maxScroll = MaxScroll();
+	float thumb = ThumbWidth();
+	float travel = bounds.Width() - thumb;
+	float thumbX = 0;
+	if (maxScroll > 0 && travel > 0)
+		thumbX = (fStudio->ScrollX() / maxScroll) * travel;
+	ui_fill(fDraw, BRect(thumbX, bar.top + 2, thumbX + thumb, bar.bottom - 2),
+		ui_rgb(90, 90, 100));
+}
+
+void
+ArrangeView::MouseDown(BPoint where)
+{
+	MakeFocus(true);
+	SetMouseEventMask(B_POINTER_EVENTS);
+	Song& song = fStudio->GetSong();
+	Drag& drag = fStudio->GetDrag();
+
+	if (Scrollbar().Contains(where)) {
+		drag.kind = kDragArrangeScroll;
+		drag.grab = fStudio->ScrollX();
+		drag.origin = ConvertToScreen(where);
+		drag.moved = true;
+		return;
+	}
+
+	int track = song.TrackAt(where.y);
+	float beat = XToBeat(where.x);
+	if (beat < 0)
+		beat = 0;
+	int clip = track >= 0 ? song.ClipAt(track, beat) : -1;
+	bool onEdge = false;
+	if (clip >= 0) {
+		const Clip& picked = song.clips[clip];
+		float edgeL = BeatToX(picked.startBeat);
+		float edgeR = BeatToX(picked.startBeat + picked.lengthBeats);
+		onEdge = fabsf(where.x - edgeL) <= 6.f
+			|| fabsf(where.x - edgeR) <= 6.f;
+	}
+
+	float cutX = BeatToX(song.cutBeat);
+	bool onCut = where.y >= song.rulerHeight && where.y < Scrollbar().top
+		&& fabsf(where.x - cutX) <= 5.f;
+	// A clip edge wins when it sits on the cut line, so the end can be pulled.
+	if (!onEdge && (where.y < song.rulerHeight || onCut)) {
+		float at = XToBeat(where.x);
+		if (at < 0)
+			at = 0;
+		song.cutBeat = song.Snap(at);
+		drag.kind = kDragCutLine;
+		drag.moved = true;
+		drag.origin = ConvertToScreen(where);
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	int tool = song.tool;
+	if (tool < kToolPointer || tool > kToolListen)
+		tool = kToolPointer;
+
+	if (tool == kToolRange) {
+		float at = song.Snap(beat);
+		song.rangeOn = true;
+		song.rangeStart = at;
+		song.rangeEnd = at;
+		drag.kind = kDragRange;
+		drag.moved = true;
+		drag.origin = ConvertToScreen(where);
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (tool == kToolListen) {
+		song.playhead = song.Snap(beat);
+		if (track >= 0)
+			song.selectedTrack = track;
+		if (clip >= 0)
+			song.selectedClip = clip;
+		if (!fStudio->IsPlaying())
+			fStudio->TogglePlay();
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (tool == kToolPaint) {
+		if (clip >= 0) {
+			song.selectedTrack = track;
+			song.selectedClip = clip;
+			fStudio->InvalidateArrange();
+			return;
+		}
+		if (track >= 0) {
+			fStudio->PushUndo();
+			Clip made;
+			made.track = track;
+			made.startBeat = song.Snap(beat);
+			made.lengthBeats = song.beatsPerBar > 0
+				? (float)song.beatsPerBar : 1.f;
+			made.name = "Clip";
+			made.color = song.tracks[track].color;
+			made.audio = !song.tracks[track].midi;
+			made.muted = false;
+			song.clips.push_back(made);
+			song.selectedTrack = track;
+			song.selectedClip = (int)song.clips.size() - 1;
+			fStudio->CommitEdit();
+			return;
+		}
+		song.playhead = song.Snap(beat);
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (tool != kToolPointer) {
+		if (clip < 0) {
+			song.playhead = song.Snap(beat);
+			if (track >= 0)
+				song.selectedTrack = track;
+			song.selectedClip = -1;
+			fStudio->InvalidateArrange();
+			return;
+		}
+		if (tool == kToolSplice) {
+			if (song.NextOnTrack(clip) < 0) {
+				song.selectedTrack = track;
+				song.selectedClip = clip;
+				fStudio->InvalidateArrange();
+				return;
+			}
+			fStudio->PushUndo();
+			song.SpliceNext(clip);
+			fStudio->CommitEdit();
+			return;
+		}
+		if (tool == kToolErase) {
+			fStudio->PushUndo();
+			song.clips.erase(song.clips.begin() + clip);
+			song.selectedTrack = track;
+			song.selectedClip = -1;
+			fStudio->CommitEdit();
+			return;
+		}
+		if (tool == kToolMute) {
+			fStudio->PushUndo();
+			song.clips[clip].muted = !song.clips[clip].muted;
+			song.selectedTrack = track;
+			song.selectedClip = clip;
+			fStudio->CommitEdit();
+			return;
+		}
+	}
+
+	if (track >= 0) {
+		if (clip >= 0) {
+			song.selectedTrack = track;
+			song.selectedClip = clip;
+			const Clip& picked = song.clips[clip];
+			float edgeL = BeatToX(picked.startBeat);
+			float edgeR = BeatToX(picked.startBeat + picked.lengthBeats);
+			float fromLeft = fabsf(where.x - edgeL);
+			float fromRight = fabsf(where.x - edgeR);
+			drag.kind = kDragClip;
+			if (fromLeft <= 6.f && fromLeft <= fromRight)
+				drag.kind = kDragTrimStart;
+			else if (fromRight <= 6.f)
+				drag.kind = kDragTrimEnd;
+			drag.index = clip;
+			drag.grab = beat - picked.startBeat;
+			drag.origin = ConvertToScreen(where);
+			drag.moved = false;
+			fStudio->InvalidateArrange();
+			return;
+		}
+		song.selectedTrack = track;
+	}
+	song.selectedClip = -1;
+	song.playhead = song.Snap(beat);
+	fStudio->InvalidateArrange();
+}
+
+void
+ArrangeView::MouseMoved(BPoint where, uint32 transit, const BMessage* message)
+{
+	(void)transit;
+	(void)message;
+	Drag& drag = fStudio->GetDrag();
+	if (drag.kind == kDragNone)
+		return;
+
+	BPoint screen = ConvertToScreen(where);
+	if (drag.kind == kDragCutLine) {
+		Song& song = fStudio->GetSong();
+		float beat = XToBeat(where.x);
+		if (beat < 0)
+			beat = 0;
+		song.cutBeat = song.Snap(beat);
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (drag.kind == kDragArrangeScroll) {
+		float dx = screen.x - drag.origin.x;
+		float travel = Bounds().Width() - ThumbWidth();
+		float next = drag.grab;
+		if (travel > 1)
+			next += dx * (MaxScroll() / travel);
+		fStudio->SetScrollX(next);
+		return;
+	}
+
+	if (drag.kind == kDragRange) {
+		Song& song = fStudio->GetSong();
+		song.rangeEnd = song.Snap(XToBeat(where.x));
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (drag.kind == kDragTrimStart || drag.kind == kDragTrimEnd) {
+		if (!drag.moved) {
+			if (!ui_past_threshold(screen, drag.origin))
+				return;
+			fStudio->PushUndo();
+			drag.moved = true;
+		}
+		Song& song = fStudio->GetSong();
+		if (drag.index < 0 || drag.index >= (int)song.clips.size())
+			return;
+		if (drag.kind == kDragTrimStart)
+			song.TrimStart(drag.index, XToBeat(where.x));
+		else
+			song.TrimEnd(drag.index, XToBeat(where.x));
+		Clip& clip = song.clips[drag.index];
+		song.selectedTrack = clip.track;
+		song.selectedClip = drag.index;
+		fStudio->InvalidateArrange();
+		return;
+	}
+
+	if (drag.kind != kDragClip)
+		return;
+	if (!drag.moved) {
+		if (!ui_past_threshold(screen, drag.origin))
+			return;
+		fStudio->PushUndo();
+		drag.moved = true;
+	}
+
+	Song& song = fStudio->GetSong();
+	if (drag.index < 0 || drag.index >= (int)song.clips.size())
+		return;
+	Clip& clip = song.clips[drag.index];
+	float start = song.Snap(XToBeat(where.x) - drag.grab);
+	if (start < 0)
+		start = 0;
+	clip.startBeat = start;
+	int track = song.TrackAt(where.y);
+	if (track >= 0)
+		clip.track = track;
+	song.selectedTrack = clip.track;
+	song.selectedClip = drag.index;
+	fStudio->InvalidateArrange();
+}
+
+void
+ArrangeView::MouseUp(BPoint where)
+{
+	fStudio->EndDrag(ConvertToScreen(where));
+}

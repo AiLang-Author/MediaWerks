@@ -1,0 +1,180 @@
+#ifndef ARDOUR_UI_ENGINE_H
+#define ARDOUR_UI_ENGINE_H
+
+// libardour. Playback uses ALSA pcm "default" (PipeWire). Dummy is the fallback.
+
+void engine_prepare();
+bool engine_start(const char* session_dir, const char* snapshot);
+void engine_shutdown();
+
+bool engine_ok();
+const char* engine_status();
+const char* engine_detail();
+// "HDMI" when ALSA default is running, "Dummy" otherwise.
+const char* engine_backend();
+
+void engine_roll();
+void engine_stop();
+void engine_goto_zero();
+void engine_goto_end();
+void engine_locate_beats(double beats);
+bool engine_rolling();
+double engine_playhead_beats();
+double engine_bpm();
+
+// One tempo and one meter at the start of the map. Returns 2 when the
+// map changed, 1 when it already matched, and 0 when the write failed.
+int engine_set_timeline(double bpm, int beats_per_bar, int beat_unit);
+// Beat positions of one region after the current map. Source is the
+// file length in beats at that same constant tempo.
+bool engine_region_beats(const char* id, double* start, double* length,
+	double* offset, double* source);
+// Writes the auto-loop range and turns engine looping on or off.
+// Turning it on starts playback at the brace when transport is stopped.
+// False when the range is empty.
+bool engine_set_loop(int on, double start_beat, double end_beat);
+int engine_sample_rate();
+
+// Plain copies of the audio tracks and playlist regions. Filled once
+// when the session is ready. Master is not an arrange lane.
+
+struct EngineTrack {
+	char	name[96];
+	int		channels;
+	int		midi;
+};
+
+struct EngineRegion {
+	int		track;
+	char	name[96];
+	int		channels;
+	double	start_beats;
+	double	length_beats;
+	double	offset_beats;
+	double	source_beats;
+	char	path[2][512];
+	char	id[32];
+	int		muted;
+	// scale is linear region gain. Negative means inverted polarity.
+	float	scale;
+	int		fade_in;
+	int		fade_out;
+};
+
+int engine_track_count();
+bool engine_track(int index, EngineTrack* out);
+
+// Live strip. fader is the Studio One position (0.75 is 0 dB). pan is
+// -1..1. mute and solo are the route's own buttons, not solo-mute.
+// rec is read for the picture. input is the monitor button.
+struct EngineStrip {
+	char	name[96];
+	float	fader;
+	float	pan;
+	int		mute;
+	int		solo;
+	int		rec;
+	int		input;
+};
+
+bool engine_strip(int index, EngineStrip* out);
+bool engine_master(EngineStrip* out);
+
+// Gain and pan return the position the engine kept. Mute and solo return
+// false when the route will not take the change, so the button can stay put.
+// A change marks the session dirty. Save writes the live copy, not the
+// original test session.
+float engine_set_gain(const char* name, float position);
+float engine_set_pan(const char* name, float pan);
+bool engine_set_mute(const char* name, int on);
+bool engine_set_solo(const char* name, int on);
+// on selects MonitorInput. Off selects MonitorDisk. This does not open
+// a capture device and does not change the ALSA input.
+bool engine_set_monitor(const char* name, int on);
+// A fatal engine error used to park the calling thread. The handler
+// runs instead, then the process exits so the window does not stay up.
+typedef void (*EngineCrashFn)(const char* text);
+void engine_set_crash_handler(EngineCrashFn fn);
+bool engine_save();
+bool engine_dirty();
+
+// Directory and snapshot name of the session that is open.
+bool engine_session_info(char* dir, int dirSize, char* snap, int snapSize);
+// Writes name.ardour next to the current snapshot. switch_to 0 keeps
+// the current name. switch_to 1 makes that name the current snapshot.
+// False when the name is illegal or the write fails.
+bool engine_save_snapshot(const char* name, int switch_to);
+// Copies this session into parent/name. switch_to 0 stays here.
+// switch_to 1 keeps working in the copy. Refuses the original test
+// session and a folder that already exists.
+bool engine_save_copy(const char* parent, const char* name, int switch_to,
+	int copy_media, int copy_external, int include_media);
+// Renames the session directory. Refuses home/live, because the next
+// launch opens that folder, and refuses the original test session.
+bool engine_rename_session(const char* name);
+// Closes the current session and opens dir/snap on the running engine.
+// The sound card stays up. Refuses the original test session.
+bool engine_open_session(const char* dir, const char* snap);
+// Creates parent/name and opens it. Does not clear the original test
+// session. Refuses a folder that already exists.
+bool engine_new_session(const char* parent, const char* name);
+
+// Audio inputs of one route. other is the live connection, or the
+// remembered hardware connection when nothing is patched right now.
+struct EngineInput {
+	char	port[48];
+	char	other[160];
+};
+
+int engine_inputs(const char* name, EngineInput* out, int max);
+
+// One end a port can connect to. id is empty for Off, otherwise the
+// full port name. current is the live connection, not a saved one.
+struct EngineEnd {
+	char	id[160];
+	char	label[96];
+	int		current;
+};
+
+// Sources for one audio input. The first row is Off. Other rows are
+// outputs of other routes, then physical capture ports if the backend
+// has published any. Capture stays off, so those ports are usually absent.
+int engine_input_choices(const char* name, int channel, EngineEnd* out, int max);
+// other_port empty, or "Off", drops the live connections on that input.
+bool engine_set_input(const char* name, int channel, const char* other_port);
+
+// "Master", "HDMI", or "Off". A track can take Master or Off. The master
+// bus can take HDMI or Off. HDMI is the existing system:playback ports.
+// This does not open a device and does not enable capture.
+bool engine_set_output(const char* name, const char* which);
+void engine_output_label(const char* name, char* dest, int size);
+
+// 0..1 on the same scale as the fader. 0 when the route is silent.
+float engine_meter(const char* name);
+
+// Mute and solo land on the process thread, which marks the session
+// dirty. A read-only mount cannot be saved, so drop that flag there.
+// A writable session keeps it until Save.
+void engine_keep_clean();
+
+// Put these effect names, in order, on the named route. An empty list
+// clears them. The insert is in memory for this run. Save does not
+// yet write it back as an Ardour plugin.
+void engine_set_inserts(const char* track, const char* const* names, int count);
+// index is the nth heard insert on the track, in chain order. enabled 0
+// deactivates that processor. run() then leaves the buffer alone.
+bool engine_set_insert_enabled(const char* track, int index, int enabled);
+int engine_region_count();
+bool engine_region(int index, EngineRegion* out);
+
+// The arrange is the picture. This writes it onto the playlists: move,
+// trim, split, mute, delete, region gain, fades, and a drag onto another
+// audio track. A clip with an empty region id is left alone. This does not save.
+class Song;
+void engine_sync_arrangement(Song& song);
+
+// Peak-normalize the region to just under 0 dB. scale_out receives the
+// gain the region kept. False when the region is missing or silent.
+bool engine_normalize_region(const char* id, float* scale_out);
+
+#endif
