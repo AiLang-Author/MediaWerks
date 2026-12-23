@@ -945,9 +945,7 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 	if (strcmp(action, "combine-regions") == 0) {
-		Song before = fSong;
-		if (fSong.SpliceNext(index))
-			ApplyEdit(before);
+		CombineClip(index);
 		return;
 	}
 	if (strcmp(action, "close-region-gaps") == 0
@@ -2241,30 +2239,63 @@ MainWindow::MessageReceived(BMessage* message)
 		}
 		case kMsgImportChosen:
 		{
-			bool added = false;
+			std::vector<BString> paths;
+			const char* one = message->FindString("path");
+			if (one != NULL && one[0] != '\0')
+				paths.push_back(one);
 			entry_ref ref;
 			for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; i++) {
 				BEntry entry(&ref, true);
-				char leaf[B_FILE_NAME_LENGTH];
-				if (entry.GetName(leaf) != B_OK || leaf[0] == '\0')
+				BPath path;
+				if (entry.GetPath(&path) != B_OK || path.Path()[0] == '\0')
+					continue;
+				paths.push_back(path.Path());
+			}
+			if (paths.empty())
+				break;
+			if (fPlaying)
+				Stop();
+			int track = SelectedAudioTrack();
+			float beat = fSong.Snap(fSong.playhead);
+			bool added = false;
+			for (size_t i = 0; i < paths.size(); i++) {
+				BString full = paths[i];
+				BString leaf(full);
+				int32 slash = leaf.FindLast('/');
+				if (slash >= 0)
+					leaf.Remove(0, slash + 1);
+				if (leaf.Length() == 0)
 					continue;
 				bool exists = false;
 				for (size_t n = 0; n < fSong.pool.size(); n++) {
 					if (fSong.pool[n].folder == kFolderMedia
 						&& fSong.pool[n].name == leaf) {
+						if (fSong.pool[n].path.Length() == 0)
+							fSong.pool[n].path = full;
 						exists = true;
 						break;
 					}
 				}
-				if (exists)
+				if (!exists) {
+					if (!added)
+						PushUndo();
+					PoolItem item;
+					item.name = leaf;
+					item.folder = kFolderMedia;
+					item.audio = true;
+					item.path = full;
+					fSong.pool.push_back(item);
+					added = true;
+				}
+				if (track < 0)
+					continue;
+				EnginePlacement placed;
+				if (!engine_import_file(full.String(),
+					fSong.tracks[(size_t)track].name.String(), beat, &placed))
 					continue;
 				if (!added)
 					PushUndo();
-				PoolItem item;
-				item.name = leaf;
-				item.folder = kFolderMedia;
-				item.audio = true;
-				fSong.pool.push_back(item);
+				AddPlacedClip(track, beat, placed);
 				added = true;
 			}
 			if (added) {
@@ -2916,22 +2947,29 @@ MainWindow::EndDrag(BPoint screen)
 		plugin_apply_chain(hit.track, fSong);
 	} else if (drag.kind == kDragFile && drag.moved && hit.area == kHitArrange
 		&& hit.track >= 0 && hit.track < (int)fSong.tracks.size()) {
-		PushUndo();
-		Clip clip;
-		clip.track = hit.track;
-		clip.startBeat = fSong.Snap(hit.beat);
-		clip.lengthBeats = 8;
-		clip.name = drag.name;
-		ui_strip_wav(clip.name);
-		clip.color = fSong.tracks[clip.track].color;
-		clip.audio = drag.audio;
-		clip.channels = fSong.tracks[clip.track].channels;
-		if (clip.channels < 1)
-			clip.channels = 1;
-		fSong.clips.push_back(clip);
-		fSong.selectedTrack = clip.track;
-		fSong.selectedClip = (int)fSong.clips.size() - 1;
-		NoteDirty();
+		const char* path = NULL;
+		for (size_t n = 0; n < fSong.pool.size(); n++) {
+			if (fSong.pool[n].name == drag.name && fSong.pool[n].path.Length() > 0) {
+				path = fSong.pool[n].path.String();
+				break;
+			}
+		}
+		if (path == NULL) {
+			fprintf(stderr, "engine: import refused, no path\n");
+		} else if (fSong.tracks[(size_t)hit.track].midi) {
+			fprintf(stderr, "engine: import refused, midi\n");
+		} else {
+			if (fPlaying)
+				Stop();
+			float beat = fSong.Snap(hit.beat);
+			EnginePlacement placed;
+			if (engine_import_file(path,
+				fSong.tracks[(size_t)hit.track].name.String(), beat, &placed)) {
+				PushUndo();
+				AddPlacedClip(hit.track, beat, placed);
+				NoteDirty();
+			}
+		}
 	} else if (drag.kind == kDragEffect && drag.moved && hit.slot >= 0
 		&& hit.track >= 0 && hit.track < (int)fSong.tracks.size()) {
 		PushUndo();
@@ -3678,6 +3716,88 @@ MainWindow::LoadArrangement()
 	MarkClean();
 	fprintf(stderr, "ui: arrangement %d tracks %d clips height %.0f\n",
 		(int)fSong.tracks.size(), (int)fSong.clips.size(), fSong.trackHeight);
+}
+
+int
+MainWindow::SelectedAudioTrack()
+{
+	int track = fSong.selectedTrack;
+	if (track >= 0 && track < (int)fSong.tracks.size()) {
+		if (!fSong.tracks[(size_t)track].midi)
+			return track;
+		fprintf(stderr, "engine: import refused, midi\n");
+		return -1;
+	}
+	for (int i = 0; i < (int)fSong.tracks.size(); i++) {
+		if (!fSong.tracks[(size_t)i].midi)
+			return i;
+	}
+	fprintf(stderr, "engine: import refused\n");
+	return -1;
+}
+
+void
+MainWindow::AddPlacedClip(int track, float beat, const EnginePlacement& placed)
+{
+	if (track < 0 || track >= (int)fSong.tracks.size())
+		return;
+	Clip clip;
+	clip.track = track;
+	clip.startBeat = beat;
+	clip.lengthBeats = (float)placed.length_beats;
+	if (clip.lengthBeats < 0.05f)
+		clip.lengthBeats = 0.05f;
+	clip.name = placed.name[0] != '\0' ? placed.name : "Audio";
+	ui_strip_wav(clip.name);
+	clip.color = fSong.tracks[(size_t)track].color;
+	clip.audio = true;
+	clip.channels = placed.channels > 0 ? placed.channels : 1;
+	if (clip.channels > 2)
+		clip.channels = 2;
+	clip.regionId = placed.id;
+	clip.offsetBeats = 0;
+	clip.sourceBeats = (float)placed.source_beats;
+	if (clip.sourceBeats < clip.lengthBeats)
+		clip.sourceBeats = clip.lengthBeats;
+	clip.peakId = peaks_load(placed.path[0],
+		placed.path[1][0] != '\0' ? placed.path[1] : NULL);
+	if (clip.peakId >= 0) {
+		int stored = peaks_channels(clip.peakId);
+		if (stored == 1 || stored == 2)
+			clip.channels = stored;
+	}
+	fSong.clips.push_back(clip);
+	fSong.selectedTrack = track;
+	fSong.selectedClip = (int)fSong.clips.size() - 1;
+}
+
+void
+MainWindow::CombineClip(int index)
+{
+	if (index < 0 || index >= (int)fSong.clips.size())
+		return;
+	int next = fSong.NextOnTrack(index);
+	if (next < 0)
+		return;
+	const Clip& head = fSong.clips[(size_t)index];
+	const Clip& tail = fSong.clips[(size_t)next];
+	if (head.regionId.Length() == 0 || tail.regionId.Length() == 0) {
+		fprintf(stderr, "engine: combine refused\n");
+		return;
+	}
+	Song before = fSong;
+	EnginePlacement placed;
+	if (!engine_combine_regions(head.regionId.String(), tail.regionId.String(),
+		&placed))
+		return;
+	float start = head.startBeat < tail.startBeat ? head.startBeat : tail.startBeat;
+	int track = head.track;
+	int hi = index > next ? index : next;
+	int lo = index < next ? index : next;
+	fSong.clips.erase(fSong.clips.begin() + hi);
+	fSong.clips.erase(fSong.clips.begin() + lo);
+	AddPlacedClip(track, start, placed);
+	ApplyEdit(before);
 }
 
 void

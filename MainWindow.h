@@ -6,6 +6,8 @@
 
 #include "Song.h"
 
+struct EnginePlacement;
+
 class ArrangeView;
 class BFilePanel;
 class BMenuBar;
@@ -56,6 +58,7 @@ public:
 	virtual	bool				CanRedo() const;
 	virtual	void				CommitEdit();
 	virtual	void				Cut();
+	virtual	void				CombineClip(int index);
 			void				CopySelection();
 			void				CutSelection();
 			void				PasteClipboard();
@@ -89,6 +92,9 @@ private:
 			void				InsertTracks(int position, int count,
 									const char* name, int type,
 									const char* instrument, int channels);
+			void				AddPlacedClip(int track, float beat,
+									const EnginePlacement& placed);
+			int					SelectedAudioTrack();
 			void				LoadArrangement();
 			void				InvalidatePlayhead(float fromBeat, float toBeat);
 			void				OpenSession(const char* name, const char* folder);

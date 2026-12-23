@@ -177,4 +177,25 @@ void engine_sync_arrangement(Song& song);
 // gain the region kept. False when the region is missing or silent.
 bool engine_normalize_region(const char* id, float* scale_out);
 
+// One region just placed on a playlist. path is the copied source.
+struct EnginePlacement {
+	char	id[32];
+	char	name[96];
+	double	length_beats;
+	double	source_beats;
+	char	path[2][512];
+	int		channels;
+};
+
+// Copies path into the open session and places one whole-file region
+// on that audio track at beat. A MIDI file is refused. False when the
+// track is missing or the read fails.
+bool engine_import_file(const char* path, const char* track, double beat,
+	EnginePlacement* out);
+// Bounces two regions on the same audio playlist into one new source.
+// The two old regions leave the playlist. False when either id is
+// missing or they are not on the same track.
+bool engine_combine_regions(const char* id_a, const char* id_b,
+	EnginePlacement* out);
+
 #endif

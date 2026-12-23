@@ -592,9 +592,7 @@ ArrangeView::MouseDown(BPoint where)
 				fStudio->InvalidateArrange();
 				return;
 			}
-			fStudio->PushUndo();
-			song.SpliceNext(clip);
-			fStudio->CommitEdit();
+			fStudio->CombineClip(clip);
 			return;
 		}
 		if (tool == kToolErase) {
