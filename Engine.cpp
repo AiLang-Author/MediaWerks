@@ -27,6 +27,7 @@
 #include "pbd/receiver.h"
 
 #include "ardour/ardour.h"
+#include "ardour/audio_track.h"
 #include "ardour/audio_backend.h"
 #include "ardour/audioengine.h"
 #include "ardour/audioregion.h"
@@ -219,7 +220,12 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 				continue;
 			if (route->is_master() || route->is_auditioner() || route->is_monitor())
 				continue;
-			if (std::dynamic_pointer_cast<ARDOUR::Track>(route) == NULL)
+			std::shared_ptr<ARDOUR::Track> asTrack
+				= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+			bool audioBus = !asTrack
+				&& (route->presentation_info().flags()
+					& ARDOUR::PresentationInfo::AudioBus) != 0;
+			if (!asTrack && !audioBus)
 				continue;
 			Ordered item;
 			item.order = (int)route->presentation_info().order();
@@ -234,10 +240,16 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 		std::shared_ptr<ARDOUR::Route> route = ordered[t].route;
 		std::shared_ptr<ARDOUR::Track> track
 			= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+		bool audioBus = !track
+			&& (route->presentation_info().flags()
+				& ARDOUR::PresentationInfo::AudioBus) != 0;
+		if (!track && !audioBus)
+			continue;
 		EngineTrack info;
 		memset(&info, 0, sizeof(info));
 		copy_text(info.name, sizeof(info.name), route->name());
-		info.midi = track->data_type() != ARDOUR::DataType::AUDIO;
+		info.midi = route->data_type() != ARDOUR::DataType::AUDIO;
+		info.bus = audioBus ? 1 : 0;
 		int channels = (int)route->n_outputs().n_audio();
 		if (channels < 1)
 			channels = 1;
@@ -249,7 +261,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 		int trackIndex = (int)gTracks.size();
 		gTracks.push_back(info);
 
-		if (info.midi)
+		if (info.midi || !track)
 			continue;
 		std::shared_ptr<ARDOUR::Playlist> playlist = track->playlist();
 		if (!playlist)
@@ -1102,8 +1114,6 @@ route_named(ARDOUR::Session* session, const std::string& name)
 		if (!route)
 			continue;
 		if (route->is_master() || route->is_auditioner() || route->is_monitor())
-			continue;
-		if (std::dynamic_pointer_cast<ARDOUR::Track>(route) == NULL)
 			continue;
 		if (route->name() == name)
 			return route;
@@ -3084,6 +3094,118 @@ engine_combine_regions(const char* id_a, const char* id_b, EnginePlacement* out)
 		return false;
 	} catch (...) {
 		fprintf(stderr, "engine: combine failed\n");
+		return false;
+	}
+}
+
+bool
+engine_add_audio_route(const char* name, int channels, int count, int bus,
+	int position, const char* relative)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	if (channels < 1)
+		channels = 2;
+	if (channels > 2)
+		channels = 2;
+	if (count < 1)
+		count = 1;
+	if (count > 32)
+		count = 32;
+	ensure_pool();
+	ARDOUR::Session* session = NULL;
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL) {
+			fprintf(stderr, "engine: route refused\n");
+			return false;
+		}
+		session = gSession;
+	}
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::PresentationInfo::order_t order
+			= ARDOUR::PresentationInfo::max_order;
+		if (position == 0)
+			order = 0;
+		else if (position == 1 || position == 2) {
+			std::shared_ptr<ARDOUR::Route> anchor = route_named(session,
+				relative != NULL ? relative : "");
+			if (anchor) {
+				order = anchor->presentation_info().order();
+				if (position == 2
+					&& order < ARDOUR::PresentationInfo::max_order)
+					order = order + 1;
+			}
+		}
+		std::shared_ptr<ARDOUR::RouteGroup> group;
+		std::string made;
+		if (bus) {
+			ARDOUR::RouteList routes = session->new_audio_route(channels,
+				channels, group, (uint32_t)count, name,
+				ARDOUR::PresentationInfo::AudioBus, order);
+			if (routes.empty() || !routes.front()) {
+				fprintf(stderr, "engine: route failed\n");
+				return false;
+			}
+			made = routes.front()->name();
+			fprintf(stderr, "engine: route %s bus\n", made.c_str());
+		} else {
+			ARDOUR::AudioTrackList tracks = session->new_audio_track(channels,
+				channels, group, (uint32_t)count, name, order, ARDOUR::Normal,
+				false, false);
+			if (tracks.empty() || !tracks.front()) {
+				fprintf(stderr, "engine: route failed\n");
+				return false;
+			}
+			made = tracks.front()->name();
+			fprintf(stderr, "engine: route %s track\n", made.c_str());
+		}
+		collect_arrangement(session, gRate);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: route failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: route failed\n");
+		return false;
+	}
+}
+
+bool
+engine_remove_route(const char* name)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: route remove refused\n");
+		return false;
+	}
+	ensure_pool();
+	ARDOUR::Session* session = NULL;
+	{
+		std::lock_guard<std::mutex> lock(gMu);
+		if (gPhase.load() != kReady || gSession == NULL) {
+			fprintf(stderr, "engine: route remove refused\n");
+			return false;
+		}
+		session = gSession;
+	}
+	try {
+		std::shared_ptr<ARDOUR::Route> route = route_named(session, name);
+		if (!route) {
+			fprintf(stderr, "engine: route remove refused %s\n", name);
+			return false;
+		}
+		session->remove_route(route);
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: route %s remove\n", name);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: route remove failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: route remove failed\n");
 		return false;
 	}
 }

@@ -42,6 +42,8 @@ struct EngineTrack {
 	char	name[96];
 	int		channels;
 	int		midi;
+	// 1 for an audio bus. It has a strip and no playlist.
+	int		bus;
 };
 
 struct EngineRegion {
@@ -197,5 +199,14 @@ bool engine_import_file(const char* path, const char* track, double beat,
 // missing or they are not on the same track.
 bool engine_combine_regions(const char* id_a, const char* id_b,
 	EnginePlacement* out);
+
+// Adds count audio tracks, or buses when bus is set. position is
+// 0 first, 1 before relative, 2 after relative, and 3 at the end.
+// Inputs are not auto-connected, so a new track does not open capture.
+// MIDI and an instrument are not created here.
+bool engine_add_audio_route(const char* name, int channels, int count,
+	int bus, int position, const char* relative);
+// Removes that track or bus. Master is refused.
+bool engine_remove_route(const char* name);
 
 #endif

@@ -44,6 +44,7 @@ enum {
 	kMsgSaveAsResult	= 'svrs',
 	kMsgPromptResult	= 'pmrs',
 	kMsgAddRouteResult	= 'adrs',
+	kMsgSetFader		= 'fadr',
 	kMsgPropertiesResult = 'prrs',
 	kMsgSongSetupResult	= 'snrs',
 	kMsgOptionsResult	= 'optr',
