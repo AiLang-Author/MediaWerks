@@ -44,6 +44,11 @@ struct EngineTrack {
 	int		midi;
 	// 1 for an audio bus. It has a strip and no playlist.
 	int		bus;
+	// The first four plugin inserts already on the route. Empty slots
+	// stay empty. knob is normalized 0..1. insert_on is the processor.
+	char	insert[4][64];
+	float	knob[4][3];
+	int		insert_on[4];
 };
 
 struct EngineRegion {
@@ -159,13 +164,28 @@ float engine_meter(const char* name);
 // A writable session keeps it until Save.
 void engine_keep_clean();
 
-// Put these effect names, in order, on the named route. An empty list
-// clears them. The insert is in memory for this run. Save does not
-// yet write it back as an Ardour plugin.
-void engine_set_inserts(const char* track, const char* const* names, int count);
+// One effect the strip wants on a route. uid and path are what the
+// scanner stored. An empty uid is normal for LV2: the URI is the path.
+struct EnginePlug {
+	char	name[64];
+	char	path[512];
+	char	uid[40];
+	int		format;
+};
+
+// Put these plugs, in order, on the named route, before the fader.
+// An empty list clears them. Each one is an Ardour plugin insert, so
+// Save writes it. A plug Ardour cannot instantiate is left off and logged.
+void engine_set_inserts(const char* track, const EnginePlug* plugs, int count);
 // index is the nth heard insert on the track, in chain order. enabled 0
-// deactivates that processor. run() then leaves the buffer alone.
+// deactivates that processor. The buffer then passes through.
 bool engine_set_insert_enabled(const char* track, int index, int enabled);
+// index is the nth input control, normalized 0..1. False when that
+// insert is not on the route.
+bool engine_set_insert_param(const char* track, const char* name, int index,
+	float norm);
+// Writes the first normalized input controls. 0 when the insert is absent.
+int engine_insert_params(const char* track, const char* name, float* out, int max);
 int engine_region_count();
 bool engine_region(int index, EngineRegion* out);
 

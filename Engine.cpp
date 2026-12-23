@@ -45,6 +45,9 @@
 #include "ardour/monitor_control.h"
 #include "ardour/mute_control.h"
 #include "ardour/playlist.h"
+#include "ardour/plugin.h"
+#include "ardour/plugin_insert.h"
+#include "ardour/plugin_manager.h"
 #include "ardour/port.h"
 #include "ardour/processor.h"
 #include "ardour/region.h"
@@ -59,6 +62,8 @@
 #include "pbd/controllable.h"
 #include "pbd/id.h"
 #include "pbd/xml++.h"
+
+#include "evoral/Parameter.h"
 
 #include "temporal/tempo.h"
 
@@ -167,6 +172,10 @@ std::vector<EngineRegion> gRegions;
 double gBpm = 120;
 int gRate = 48000;
 
+void reset_bound_inserts();
+void take_route_inserts(const std::shared_ptr<ARDOUR::Route>& route,
+	EngineTrack* info);
+
 void
 copy_text(char* dest, size_t size, const std::string& text)
 {
@@ -198,6 +207,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 {
 	gTracks.clear();
 	gRegions.clear();
+	reset_bound_inserts();
 	gRate = rate > 0 ? rate : 48000;
 	double b0 = beats_at_sample(0);
 	double b1 = beats_at_sample((ARDOUR::samplepos_t)gRate);
@@ -258,6 +268,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 		if (info.midi)
 			channels = 0;
 		info.channels = channels;
+		take_route_inserts(route, &info);
 		int trackIndex = (int)gTracks.size();
 		gTracks.push_back(info);
 
@@ -756,6 +767,9 @@ engine_shutdown()
 	if (gPhase.load() == kIdle && !gInited)
 		return;
 	gPhase.store(kDown);
+	// PluginInsert is a SessionHandleRef. Our extra shared_ptr has to
+	// go before delete, or Destroyed logs that it outlived the session.
+	reset_bound_inserts();
 	if (gSession != NULL) {
 		delete gSession;
 		gSession = NULL;
@@ -1049,51 +1063,6 @@ engine_track_count()
 
 namespace {
 
-class MwInsert : public ARDOUR::Processor {
-public:
-	MwInsert(ARDOUR::Session& session, const std::string& track,
-		const std::string& plug, void* voice)
-		:
-		ARDOUR::Processor(session, plug,
-			Temporal::TimeDomainProvider(Temporal::AudioTime)),
-		fTrack(track),
-		fPlug(plug),
-		fVoice(voice)
-	{
-	}
-
-	bool can_support_io_configuration(const ARDOUR::ChanCount& in,
-		ARDOUR::ChanCount& out)
-	{
-		out = in;
-		return in.n_audio() > 0;
-	}
-
-	void run(ARDOUR::BufferSet& bufs, ARDOUR::samplepos_t, ARDOUR::samplepos_t,
-		double, ARDOUR::pframes_t nframes, bool)
-	{
-		if (!check_active() || fVoice == NULL || nframes == 0)
-			return;
-		int nch = (int)bufs.count().n_audio();
-		if (nch < 1)
-			return;
-		if (nch > 8)
-			nch = 8;
-		float* chans[8];
-		for (int i = 0; i < nch; i++)
-			chans[i] = bufs.get_audio((size_t)i).data();
-		plugin_process_voice(fVoice, chans, nch, (int)nframes);
-	}
-
-	const std::string& track() const { return fTrack; }
-	const std::string& plug() const { return fPlug; }
-
-private:
-	std::string fTrack;
-	std::string fPlug;
-	void* fVoice;
-};
-
 struct BoundInsert {
 	std::string track;
 	std::string name;
@@ -1101,6 +1070,197 @@ struct BoundInsert {
 };
 
 std::vector<BoundInsert> gInserts;
+
+void
+reset_bound_inserts()
+{
+	gInserts.clear();
+}
+
+bool
+path_has(const std::string& have, const char* want)
+{
+	if (want == NULL || want[0] == '\0')
+		return false;
+	if (have == want)
+		return true;
+	size_t n = strlen(want);
+	if (have.size() < n || have.compare(0, n, want) != 0)
+		return false;
+	if (have.size() == n)
+		return true;
+	return have[n] == '/' || want[n - 1] == '/';
+}
+
+bool
+plug_matches(const ARDOUR::PluginInfo& info, const EnginePlug& want)
+{
+	if (want.name[0] != '\0' && info.name != want.name)
+		return false;
+	bool uid = want.uid[0] != '\0';
+	bool path = want.path[0] != '\0';
+	if (!uid && !path)
+		return false;
+	if (uid && info.unique_id != want.uid)
+		return false;
+	if (path && !path_has(info.path, want.path) && info.unique_id != want.path)
+		return false;
+	return true;
+}
+
+const ARDOUR::PluginInfoList*
+plugs_for(int format)
+{
+	ARDOUR::PluginManager& mgr = ARDOUR::PluginManager::instance();
+	switch (format) {
+		case kFormatLadspa:
+			return &mgr.ladspa_plugin_info();
+		case kFormatLv2:
+			return &mgr.lv2_plugin_info();
+		case kFormatVst2:
+			return &mgr.lxvst_plugin_info();
+		case kFormatVst3:
+			return &mgr.vst3_plugin_info();
+		default:
+			return NULL;
+	}
+}
+
+std::shared_ptr<ARDOUR::PluginInfo>
+find_plug(const EnginePlug& want)
+{
+	const ARDOUR::PluginInfoList* list = plugs_for(want.format);
+	if (list == NULL)
+		return std::shared_ptr<ARDOUR::PluginInfo>();
+	for (auto const& info : *list) {
+		if (info && plug_matches(*info, want))
+			return info;
+	}
+	return std::shared_ptr<ARDOUR::PluginInfo>();
+}
+
+bool
+input_control(const std::shared_ptr<ARDOUR::Plugin>& plugin, int index,
+	uint32_t* id, ARDOUR::ParameterDescriptor* desc)
+{
+	if (!plugin || index < 0)
+		return false;
+	int seen = 0;
+	for (uint32_t n = 0; n < 128; n++) {
+		bool ok = false;
+		uint32_t which = plugin->nth_parameter(n, ok);
+		if (!ok)
+			return false;
+		if (!plugin->parameter_is_input(which))
+			continue;
+		if (seen != index) {
+			seen++;
+			continue;
+		}
+		if (desc != NULL && plugin->get_parameter_descriptor(which, *desc) != 0)
+			return false;
+		if (id != NULL)
+			*id = which;
+		return true;
+	}
+	return false;
+}
+
+float
+norm_of(const std::shared_ptr<ARDOUR::PluginInsert>& insert, int index)
+{
+	if (!insert)
+		return 0.5f;
+	std::shared_ptr<ARDOUR::Plugin> plugin = insert->plugin();
+	uint32_t id = 0;
+	ARDOUR::ParameterDescriptor desc;
+	if (!input_control(plugin, index, &id, &desc))
+		return 0.5f;
+	std::shared_ptr<ARDOUR::AutomationControl> control
+		= insert->automation_control(Evoral::Parameter(ARDOUR::PluginAutomation, 0, id));
+	float real = control ? (float)control->get_value() : plugin->get_parameter(id);
+	float norm = desc.to_interface(real);
+	if (norm < 0.f)
+		norm = 0.f;
+	if (norm > 1.f)
+		norm = 1.f;
+	return norm;
+}
+
+bool
+write_norm(const std::shared_ptr<ARDOUR::PluginInsert>& insert, int index, float norm)
+{
+	if (!insert)
+		return false;
+	if (norm < 0.f)
+		norm = 0.f;
+	if (norm > 1.f)
+		norm = 1.f;
+	std::shared_ptr<ARDOUR::Plugin> plugin = insert->plugin();
+	uint32_t id = 0;
+	ARDOUR::ParameterDescriptor desc;
+	if (!input_control(plugin, index, &id, &desc))
+		return false;
+	std::shared_ptr<ARDOUR::AutomationControl> control
+		= insert->automation_control(Evoral::Parameter(ARDOUR::PluginAutomation, 0, id));
+	if (!control)
+		return false;
+	control->set_value(desc.from_interface(norm), PBD::Controllable::NoGroup);
+	return true;
+}
+
+std::shared_ptr<ARDOUR::PluginInsert>
+insert_named(const char* track, const char* name)
+{
+	if (track == NULL || name == NULL)
+		return std::shared_ptr<ARDOUR::PluginInsert>();
+	for (size_t i = 0; i < gInserts.size(); i++) {
+		if (gInserts[i].track != track || gInserts[i].name != name)
+			continue;
+		return std::dynamic_pointer_cast<ARDOUR::PluginInsert>(gInserts[i].proc);
+	}
+	return std::shared_ptr<ARDOUR::PluginInsert>();
+}
+
+void
+take_route_inserts(const std::shared_ptr<ARDOUR::Route>& route, EngineTrack* info)
+{
+	if (!route)
+		return;
+	int n = 0;
+	std::string track = route->name();
+	route->foreach_processor([&](std::weak_ptr<ARDOUR::Processor> weak) {
+		if (n >= 4)
+			return;
+		std::shared_ptr<ARDOUR::Processor> proc = weak.lock();
+		std::shared_ptr<ARDOUR::PluginInsert> insert
+			= std::dynamic_pointer_cast<ARDOUR::PluginInsert>(proc);
+		if (!insert)
+			return;
+		std::shared_ptr<ARDOUR::Plugin> plugin = insert->plugin();
+		if (!plugin)
+			return;
+		std::string name = plugin->name();
+		if (name.empty())
+			return;
+		if (info != NULL) {
+			copy_text(info->insert[n], sizeof(info->insert[n]), name);
+			info->insert_on[n] = insert->enabled() ? 1 : 0;
+			for (int knob = 0; knob < 3; knob++)
+				info->knob[n][knob] = norm_of(insert, knob);
+			fprintf(stderr, "engine: insert %s on %s knobs %.2f %.2f %.2f %s\n",
+				name.c_str(), track.c_str(),
+				info->knob[n][0], info->knob[n][1], info->knob[n][2],
+				info->insert_on[n] ? "on" : "bypassed");
+		}
+		BoundInsert bound;
+		bound.track = track;
+		bound.name = name;
+		bound.proc = insert;
+		gInserts.push_back(bound);
+		n++;
+	});
+}
 
 std::shared_ptr<ARDOUR::Route>
 route_named(ARDOUR::Session* session, const std::string& name)
@@ -1408,7 +1568,7 @@ log_gain_step(const char* name, double coeff)
 } // namespace
 
 void
-engine_set_inserts(const char* track, const char* const* names, int count)
+engine_set_inserts(const char* track, const EnginePlug* plugs, int count)
 {
 	if (track == NULL || track[0] == '\0')
 		return;
@@ -1416,13 +1576,16 @@ engine_set_inserts(const char* track, const char* const* names, int count)
 		count = 0;
 	if (count > 4)
 		count = 4;
-	if (names == NULL)
+	if (plugs == NULL)
 		count = 0;
 
-	std::vector<std::string> wanted;
+	std::vector<EnginePlug> wanted;
 	for (int i = 0; i < count; i++) {
-		if (names[i] != NULL && names[i][0] != '\0')
-			wanted.push_back(names[i]);
+		if (plugs[i].name[0] == '\0')
+			continue;
+		if (plugs[i].format == kFormatClap)
+			continue;
+		wanted.push_back(plugs[i]);
 	}
 
 	std::vector<std::string> current;
@@ -1432,12 +1595,13 @@ engine_set_inserts(const char* track, const char* const* names, int count)
 	}
 	bool same = current.size() == wanted.size();
 	for (size_t i = 0; same && i < wanted.size(); i++) {
-		if (current[i] != wanted[i])
+		if (current[i] != wanted[i].name)
 			same = false;
 	}
 	if (same)
 		return;
 
+	ensure_pool();
 	ARDOUR::Session* session = NULL;
 	std::shared_ptr<ARDOUR::Route> route;
 	{
@@ -1455,6 +1619,33 @@ engine_set_inserts(const char* track, const char* const* names, int count)
 		return;
 	}
 
+	struct KeptNorm {
+		std::string name;
+		float norm[8];
+		int count;
+	};
+	std::vector<KeptNorm> keptNorm;
+	for (size_t i = 0; i < gInserts.size(); i++) {
+		if (gInserts[i].track != track)
+			continue;
+		std::shared_ptr<ARDOUR::PluginInsert> insert
+			= std::dynamic_pointer_cast<ARDOUR::PluginInsert>(gInserts[i].proc);
+		if (!insert)
+			continue;
+		KeptNorm kept;
+		kept.name = gInserts[i].name;
+		kept.count = 0;
+		for (int knob = 0; knob < 8; knob++) {
+			uint32_t id = 0;
+			if (!input_control(insert->plugin(), knob, &id, NULL))
+				break;
+			kept.norm[knob] = norm_of(insert, knob);
+			kept.count++;
+		}
+		if (kept.count > 0)
+			keptNorm.push_back(kept);
+	}
+
 	for (size_t i = 0; i < gInserts.size();) {
 		if (gInserts[i].track != track) {
 			i++;
@@ -1468,28 +1659,56 @@ engine_set_inserts(const char* track, const char* const* names, int count)
 		gInserts.erase(gInserts.begin() + (long)i);
 	}
 
+	Temporal::TempoMap::fetch();
 	for (size_t i = 0; i < wanted.size(); i++) {
-		void* voice = plugin_prepare_insert_name(track, wanted[i].c_str());
-		if (voice == NULL) {
-			fprintf(stderr, "engine: insert %s on %s did not load\n",
-				wanted[i].c_str(), track);
+		const EnginePlug& want = wanted[i];
+		std::shared_ptr<ARDOUR::PluginInfo> info = find_plug(want);
+		if (!info) {
+			fprintf(stderr, "engine: insert %s on %s unknown (%s)\n",
+				want.name, track, want.path[0] != '\0' ? want.path : want.uid);
 			continue;
 		}
-		std::shared_ptr<MwInsert> insert(new MwInsert(*session, track,
-			wanted[i], voice));
+		if (info->is_instrument()) {
+			fprintf(stderr, "engine: insert %s on %s refused, instrument\n",
+				want.name, track);
+			continue;
+		}
+		std::shared_ptr<ARDOUR::Plugin> plug;
+		try {
+			plug = info->load(*session);
+		} catch (std::exception& err) {
+			fprintf(stderr, "engine: insert %s on %s did not load (%s)\n",
+				want.name, track, err.what());
+			continue;
+		} catch (...) {
+			plug.reset();
+		}
+		if (!plug) {
+			fprintf(stderr, "engine: insert %s on %s did not load\n",
+				want.name, track);
+			continue;
+		}
+		std::shared_ptr<ARDOUR::PluginInsert> insert(
+			new ARDOUR::PluginInsert(*session, *route, plug));
 		int added = route->add_processor(insert, ARDOUR::PreFader, NULL, true);
 		if (added != 0) {
 			fprintf(stderr, "engine: insert %s on %s failed %d\n",
-				wanted[i].c_str(), track, added);
-			plugin_release_insert(track, wanted[i].c_str());
+				want.name, track, added);
 			continue;
 		}
 		BoundInsert bound;
 		bound.track = track;
-		bound.name = wanted[i];
+		bound.name = want.name;
 		bound.proc = insert;
 		gInserts.push_back(bound);
-		fprintf(stderr, "engine: insert %s on %s\n", wanted[i].c_str(), track);
+		for (size_t k = 0; k < keptNorm.size(); k++) {
+			if (keptNorm[k].name != want.name)
+				continue;
+			for (int knob = 0; knob < keptNorm[k].count; knob++)
+				write_norm(insert, knob, keptNorm[k].norm[knob]);
+			break;
+		}
+		fprintf(stderr, "engine: insert %s on %s\n", want.name, track);
 	}
 
 	for (size_t i = 0; i < current.size(); i++) {
@@ -1527,6 +1746,39 @@ engine_set_insert_enabled(const char* track, int index, int enabled)
 		return true;
 	}
 	return false;
+}
+
+bool
+engine_set_insert_param(const char* track, const char* name, int index, float norm)
+{
+	if (track == NULL || name == NULL || name[0] == '\0' || index < 0)
+		return false;
+	std::shared_ptr<ARDOUR::PluginInsert> insert = insert_named(track, name);
+	if (!insert)
+		return false;
+	return write_norm(insert, index, norm);
+}
+
+int
+engine_insert_params(const char* track, const char* name, float* out, int max)
+{
+	if (out == NULL || max <= 0)
+		return 0;
+	std::shared_ptr<ARDOUR::PluginInsert> insert = insert_named(track, name);
+	if (!insert)
+		return 0;
+	int count = max;
+	if (count > 8)
+		count = 8;
+	int got = 0;
+	for (int i = 0; i < count; i++) {
+		uint32_t id = 0;
+		if (!input_control(insert->plugin(), i, &id, NULL))
+			break;
+		out[i] = norm_of(insert, i);
+		got++;
+	}
+	return got;
 }
 
 bool

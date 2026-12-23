@@ -2016,6 +2016,18 @@ MainWindow::QuitRequested()
 	return true;
 }
 
+static int
+track_named(const Song& song, const char* name)
+{
+	if (name == NULL || name[0] == '\0')
+		return -1;
+	for (int i = 0; i < (int)song.tracks.size(); i++) {
+		if (song.tracks[(size_t)i].name == name)
+			return i;
+	}
+	return -1;
+}
+
 void
 MainWindow::MessageReceived(BMessage* message)
 {
@@ -2416,6 +2428,87 @@ MainWindow::MessageReceived(BMessage* message)
 			}
 			if (fSong.master.name == name)
 				fSong.master.fader = kept;
+			NoteDirty();
+			InvalidateSong();
+			break;
+		}
+		case kMsgSetInsert:
+		{
+			const char* name = message->FindString("name");
+			const char* effect = message->FindString("effect");
+			int32 slot = 0;
+			message->FindInt32("slot", &slot);
+			int index = track_named(fSong, name);
+			if (index < 0 || slot < 0 || slot > 3)
+				break;
+			Track& track = fSong.tracks[(size_t)index];
+			if (effect == NULL)
+				effect = "";
+			track.insert[slot] = effect;
+			track.insertOn[slot] = true;
+			for (int knob = 0; knob < 3; knob++)
+				track.knob[slot][knob] = 0.5f;
+			fSong.selectedTrack = index;
+			plugin_apply_chain(index, fSong);
+			NoteDirty();
+			InvalidateSong();
+			break;
+		}
+		case kMsgSetInsertParam:
+		{
+			const char* name = message->FindString("name");
+			int32 slot = 0;
+			int32 knob = 0;
+			message->FindInt32("slot", &slot);
+			message->FindInt32("index", &knob);
+			float pos = 0.5f;
+			if (message->FindFloat("pos", &pos) != B_OK) {
+				const char* text = message->FindString("pos");
+				if (text != NULL && text[0] != '\0')
+					pos = strtof(text, NULL);
+			}
+			int index = track_named(fSong, name);
+			if (index < 0 || slot < 0 || slot > 3 || knob < 0 || knob > 2)
+				break;
+			Track& track = fSong.tracks[(size_t)index];
+			if (track.insert[slot].Length() == 0)
+				break;
+			if (pos < 0.f)
+				pos = 0.f;
+			if (pos > 1.f)
+				pos = 1.f;
+			track.knob[slot][knob] = pos;
+			const Effect* found = fSong.FindEffect(track.insert[slot].String());
+			const char* label = "param";
+			if (found != NULL && knob < found->paramCount
+				&& found->paramName[knob].Length() > 0)
+				label = found->paramName[knob].String();
+			bool heard = plugin_set_insert_param(track.name.String(),
+				track.insert[slot].String(), (int)knob, pos);
+			if (heard) {
+				fprintf(stderr, "plugin: param %s on %s %s %.2f\n",
+					label, track.name.String(),
+					track.insert[slot].String(), pos);
+			}
+			NoteDirty();
+			InvalidateSong();
+			break;
+		}
+		case kMsgSetInsertPower:
+		{
+			const char* name = message->FindString("name");
+			int32 slot = 0;
+			int32 on = 1;
+			message->FindInt32("slot", &slot);
+			message->FindInt32("on", &on);
+			int index = track_named(fSong, name);
+			if (index < 0 || slot < 0 || slot > 3)
+				break;
+			Track& track = fSong.tracks[(size_t)index];
+			if (track.insert[slot].Length() == 0)
+				break;
+			track.insertOn[slot] = on != 0;
+			plugin_apply_bypass(index, fSong);
 			NoteDirty();
 			InvalidateSong();
 			break;
@@ -3660,6 +3753,16 @@ MainWindow::LoadArrangement()
 		for (int slot = 0; slot < 4; slot++) {
 			for (int knob = 0; knob < 3; knob++)
 				track.knob[slot][knob] = 0.5f;
+			if (info.insert[slot][0] == '\0')
+				continue;
+			track.insert[slot] = info.insert[slot];
+			track.insertOn[slot] = info.insert_on[slot] != 0;
+			for (int knob = 0; knob < 3; knob++)
+				track.knob[slot][knob] = info.knob[slot][knob];
+			fprintf(stderr, "ui: insert %s %d %s %.2f %s\n",
+				track.name.String(), slot, track.insert[slot].String(),
+				track.knob[slot][0],
+				track.insertOn[slot] ? "on" : "bypassed");
 		}
 		fSong.tracks.push_back(track);
 	}
