@@ -2098,6 +2098,18 @@ void
 plugin_editor_open(const Effect* effect, const char* track)
 {
 	open_voice(effect, track, true);
+	if (effect == NULL || track == NULL || track[0] == '\0')
+		return;
+	float norm[kMaxShow];
+	int got = engine_insert_params(track, effect->name.String(), norm, kMaxShow);
+	Voice* voice = voice_for(track, effect->name.String());
+	if (voice == NULL || got <= 0)
+		return;
+	int count = got;
+	if (count > voice->paramCount)
+		count = voice->paramCount;
+	for (int i = 0; i < count; i++)
+		apply_norm(voice, i, norm[i]);
 }
 
 void
@@ -2184,12 +2196,18 @@ plugin_editors_pump()
 			if (index >= 0) {
 				voice->drag = true;
 				voice->dragParam = index;
-				apply_norm(voice, index, norm_from_x(index, event.xbutton.x));
+				float norm = norm_from_x(index, event.xbutton.x);
+				apply_norm(voice, index, norm);
+				if (voice->track[0] != '\0')
+					engine_set_insert_param(voice->track, voice->name, index, norm);
 				draw_voice(voice);
 			}
 		} else if (event.type == MotionNotify && voice->drag) {
-			apply_norm(voice, voice->dragParam,
-				norm_from_x(voice->dragParam, event.xmotion.x));
+			float norm = norm_from_x(voice->dragParam, event.xmotion.x);
+			apply_norm(voice, voice->dragParam, norm);
+			if (voice->track[0] != '\0')
+				engine_set_insert_param(voice->track, voice->name,
+					voice->dragParam, norm);
 			draw_voice(voice);
 		} else if (event.type == ButtonRelease) {
 			voice->drag = false;
@@ -2334,33 +2352,17 @@ plugin_set_insert_param(const char* track, const char* name, int index, float no
 {
 	if (index < 0 || index >= kMaxShow)
 		return false;
+	bool heard = engine_set_insert_param(track, name, index, norm);
 	Voice* voice = voice_for(track, name);
-	if (voice == NULL || !voice->backend || !voice->onRoute)
-		return false;
-	if (index >= voice->paramCount)
-		return false;
-	apply_norm(voice, index, norm);
-	return true;
+	if (voice != NULL && voice->backend && index < voice->paramCount)
+		apply_norm(voice, index, norm);
+	return heard;
 }
 
 int
 plugin_insert_params(const char* track, const char* name, float* out, int max)
 {
-	if (out == NULL || max <= 0)
-		return 0;
-	Voice* voice = voice_for(track, name);
-	if (voice == NULL || !voice->backend)
-		return 0;
-	int count = voice->paramCount;
-	if (count > kMaxShow)
-		count = kMaxShow;
-	if (count > max)
-		count = max;
-	pthread_mutex_lock(&gMu);
-	for (int i = 0; i < count; i++)
-		out[i] = voice->norm[i];
-	pthread_mutex_unlock(&gMu);
-	return count;
+	return engine_insert_params(track, name, out, max);
 }
 
 void
@@ -2368,9 +2370,11 @@ plugin_apply_chain(int trackIndex, Song& song)
 {
 	if (trackIndex < 0 || trackIndex >= (int)song.tracks.size())
 		return;
-	const Track& track = song.tracks[trackIndex];
-	const char* names[4];
+	Track& track = song.tracks[trackIndex];
+	EnginePlug plugs[4];
+	memset(plugs, 0, sizeof(plugs));
 	int count = 0;
+	int slotOf[4];
 	for (int slot = 0; slot < 4 && count < 4; slot++) {
 		const char* name = track.insert[slot].String();
 		if (name == NULL || name[0] == '\0')
@@ -2378,23 +2382,25 @@ plugin_apply_chain(int trackIndex, Song& song)
 		const Effect* effect = song.FindEffect(name);
 		if (effect == NULL || effect->instrument || effect->format == kFormatClap)
 			continue;
-		names[count++] = name;
+		EnginePlug& plug = plugs[count];
+		copy_cap(plug.name, (int)sizeof(plug.name), name);
+		copy_cap(plug.path, (int)sizeof(plug.path), effect->path.String());
+		copy_cap(plug.uid, (int)sizeof(plug.uid), effect->uid.String());
+		plug.format = effect->format;
+		slotOf[count] = slot;
+		count++;
 	}
 	gCatalog = &song;
-	engine_set_inserts(track.name.String(), names, count);
+	engine_set_inserts(track.name.String(), plugs, count);
 	gCatalog = NULL;
 	plugin_apply_bypass(trackIndex, song);
-	for (int slot = 0; slot < 4; slot++) {
-		const char* name = song.tracks[(size_t)trackIndex].insert[slot].String();
-		if (name == NULL || name[0] == '\0')
-			continue;
-		const Effect* effect = song.FindEffect(name);
-		if (effect == NULL || effect->instrument || effect->format == kFormatClap)
-			continue;
+	for (int i = 0; i < count; i++) {
+		int slot = slotOf[i];
+		const char* name = track.insert[slot].String();
 		float norm[3];
 		int got = plugin_insert_params(track.name.String(), name, norm, 3);
 		for (int knob = 0; knob < got; knob++)
-			song.tracks[(size_t)trackIndex].knob[slot][knob] = norm[knob];
+			track.knob[slot][knob] = norm[knob];
 	}
 }
 
