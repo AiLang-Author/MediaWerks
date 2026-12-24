@@ -338,6 +338,7 @@ MainWindow::MainWindow()
 	fSongDialog(NULL),
 	fOptionsDialog(NULL),
 	fMidiDialog(NULL),
+	fConnectionDialog(NULL),
 	fHasClipboard(false)
 {
 	// BLooperList::AddLooper() already holds the lock for this thread.
@@ -441,9 +442,56 @@ snap_action(const char* action, const Song& song, float* out)
 		*out = 1.f / 14.f;
 	else if (strcmp(action, "grid-type-twentyeighths") == 0)
 		*out = 1.f / 28.f;
+	else if (strcmp(action, "grid-type-timecode") == 0
+		|| strcmp(action, "grid-type-minsec") == 0
+		|| strcmp(action, "grid-type-cdframe") == 0) {
+		float bpm = song.bpm > 1.f ? song.bpm : 120.f;
+		if (strcmp(action, "grid-type-timecode") == 0) {
+			*out = bpm / 60.f / 30.f;
+			fprintf(stderr, "arrange: clock timecode\n");
+		} else if (strcmp(action, "grid-type-minsec") == 0) {
+			*out = bpm / 60.f;
+			fprintf(stderr, "arrange: clock minsec\n");
+		} else {
+			*out = bpm / 60.f / 75.f;
+			fprintf(stderr, "arrange: clock cdframe\n");
+		}
+	} else if (strcmp(action, "set-global-quantization-1-bar") == 0)
+		*out = bar;
+	else if (strcmp(action, "set-global-quantization-quarter-note") == 0)
+		*out = 1.f;
+	else if (strcmp(action, "set-global-quantization-eighth-note") == 0)
+		*out = 0.5f;
+	else if (strcmp(action, "set-global-quantization-sixteenth-note") == 0)
+		*out = 0.25f;
+	else if (strcmp(action, "set-global-quantization-thirtysecond-note") == 0)
+		*out = 0.125f;
+	else if (strcmp(action, "set-global-quantization-sixtyfourth-note") == 0)
+		*out = 0.0625f;
+	else if (strcmp(action, "set-global-quantization-onetwentyeighth-note") == 0)
+		*out = 0.03125f;
 	else
 		return false;
 	return true;
+}
+
+static void
+start_roll_runner(MainWindow* window, BMessageRunner** runner, bool* playing,
+	TransportView* transport, Song& song)
+{
+	*playing = true;
+	plugin_sync_transport(true, song);
+	if (*runner == NULL) {
+		BMessage tick(kMsgTick);
+		*runner = new BMessageRunner(BMessenger(window), &tick, 50000);
+		if ((*runner)->InitCheck() != B_OK) {
+			delete *runner;
+			*runner = NULL;
+			*playing = false;
+		}
+	}
+	if (transport != NULL)
+		transport->InvalidateRoll();
 }
 
 void
@@ -451,6 +499,234 @@ MainWindow::HandleMenuAction(const char* action)
 {
 	if (action == NULL)
 		return;
+	if (strcmp(action, "OpenVideo") == 0) {
+		fprintf(stderr, "engine: video none\n");
+		BAlert* alert = new BAlert("Video", "This build has no video monitor.",
+			"OK");
+		alert->Show();
+		return;
+	}
+	if (strcmp(action, "QuickExport") == 0 || strcmp(action, "ExportAudio") == 0
+		|| strcmp(action, "export-mixdown") == 0 || strcmp(action, "StemExport") == 0
+		|| strcmp(action, "export-stems") == 0) {
+		int mode = (strcmp(action, "StemExport") == 0
+			|| strcmp(action, "export-stems") == 0) ? 2 : 0;
+		char path[512];
+		engine_export(mode, NULL, path, (int)sizeof(path));
+		return;
+	}
+	if (strcmp(action, "ToggleClick") == 0) {
+		engine_click_toggle();
+		return;
+	}
+	if (strcmp(action, "TogglePunch") == 0 || strcmp(action, "TogglePunchIn") == 0
+		|| strcmp(action, "TogglePunchOut") == 0) {
+		static int punch = 0;
+		if (strcmp(action, "TogglePunch") == 0)
+			punch = !punch;
+		else
+			punch = 1;
+		double start = 0;
+		double end = 4;
+		if (fSong.rangeOn) {
+			start = fSong.rangeStart;
+			end = fSong.rangeEnd;
+		}
+		engine_set_punch(start, end, punch);
+		return;
+	}
+	if (strcmp(action, "PlaySelection") == 0) {
+		double start = fSong.playhead;
+		double end = start + 1.0;
+		if (fSong.rangeOn) {
+			start = fSong.rangeStart;
+			end = fSong.rangeEnd;
+		} else if (fSong.selectedClip >= 0
+			&& fSong.selectedClip < (int)fSong.clips.size()) {
+			const Clip& clip = fSong.clips[(size_t)fSong.selectedClip];
+			if (clip.lengthBeats > 0.05f && clip.lengthBeats <= 8.f) {
+				start = clip.startBeat;
+				end = clip.startBeat + clip.lengthBeats;
+			}
+		}
+		if (engine_play_range(start, end))
+			start_roll_runner(this, &fRunner, &fPlaying, fTransport, fSong);
+		return;
+	}
+	if (strcmp(action, "record-roll") == 0) {
+		bool armed = false;
+		for (size_t i = 0; i < fSong.tracks.size(); i++) {
+			if (fSong.tracks[i].rec)
+				armed = true;
+		}
+		if (!armed) {
+			int index = fSong.selectedTrack;
+			if (index >= 0 && index < (int)fSong.tracks.size()
+				&& !fSong.tracks[(size_t)index].midi
+				&& !fSong.tracks[(size_t)index].bus) {
+				Track& track = fSong.tracks[(size_t)index];
+				track.rec = true;
+				if (!engine_set_rec(track.name.String(), 1))
+					track.rec = false;
+				armed = track.rec;
+			}
+		}
+		if (!armed || !engine_begin_record())
+			return;
+		start_roll_runner(this, &fRunner, &fPlaying, fTransport, fSong);
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "toggle-audio-connection-manager") == 0) {
+		if (fConnectionDialog != NULL) {
+			fConnectionDialog->PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
+		fConnectionDialog = show_connection_matrix(BMessenger(this), Frame());
+		return;
+	}
+	if (strcmp(action, "show-touched-automation") == 0) {
+		fSong.showAuto = !fSong.showAuto;
+		fprintf(stderr, "ui: automation %s\n", fSong.showAuto ? "on" : "off");
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "toggle-script-manager") == 0) {
+		engine_lua_routes();
+		return;
+	}
+	if (strcmp(action, "new-midi-track") == 0) {
+		if (fPlaying)
+			Stop();
+		if (!engine_add_midi_track("MIDI", 1, 3, NULL))
+			return;
+		LoadArrangement();
+		for (int i = 0; i < (int)fSong.tracks.size(); i++) {
+			if (fSong.tracks[(size_t)i].midi)
+				fSong.selectedTrack = i;
+		}
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "paint-clip") == 0) {
+		int track = fSong.selectedTrack;
+		if (track < 0)
+			track = 0;
+		PaintClip(track, fSong.Snap(fSong.playhead));
+		return;
+	}
+	if (strcmp(action, "auto-point") == 0) {
+		int track = fSong.selectedTrack;
+		if (track < 0 || track >= (int)fSong.tracks.size())
+			return;
+		int count = 0;
+		for (size_t i = 0; i < fSong.autos.size(); i++) {
+			if (fSong.autos[i].track == track && fSong.autos[i].kind == 0)
+				count++;
+		}
+		float beat = 1.f + (float)count * 4.f;
+		float value = count == 0 ? 0.85f : 0.4f;
+		AddAutoPoint(track, beat, value);
+		return;
+	}
+	if (strcmp(action, "reverse-region") == 0 || strcmp(action, "pitch-shift-region") == 0
+		|| strcmp(action, "strip-region-silence") == 0
+		|| strcmp(action, "loudness-analyze-region") == 0
+		|| strcmp(action, "spectral-analyze-region") == 0
+		|| strcmp(action, "editor-analyze-loudness") == 0) {
+		if (fSong.selectedClip < 0
+			|| fSong.selectedClip >= (int)fSong.clips.size())
+			return;
+		Clip& clip = fSong.clips[(size_t)fSong.selectedClip];
+		if (clip.regionId.Length() == 0)
+			return;
+		if (strcmp(action, "loudness-analyze-region") == 0
+			|| strcmp(action, "spectral-analyze-region") == 0
+			|| strcmp(action, "editor-analyze-loudness") == 0) {
+			float lufs = 0;
+			float hz = 0;
+			engine_loudness(clip.regionId.String(), &lufs, &hz);
+			return;
+		}
+		if (strcmp(action, "strip-region-silence") == 0) {
+			BString id = clip.regionId;
+			if (!engine_strip_silence(id.String()))
+				return;
+			LoadArrangement();
+			for (int i = 0; i < (int)fSong.clips.size(); i++) {
+				if (fSong.clips[(size_t)i].regionId != id)
+					continue;
+				fSong.selectedClip = i;
+				fSong.selectedTrack = fSong.clips[(size_t)i].track;
+				break;
+			}
+			SyncDirty();
+			InvalidateSong();
+			return;
+		}
+		Song before = fSong;
+		EnginePlacement placed;
+		float semis = strcmp(action, "pitch-shift-region") == 0 ? 1.f : 0.f;
+		int reverse = strcmp(action, "reverse-region") == 0 ? 1 : 0;
+		if (!engine_render_region(clip.regionId.String(), semis, reverse, &placed))
+			return;
+		clip.regionId = placed.id;
+		clip.name = placed.name[0] != '\0' ? placed.name : "Audio";
+		ui_strip_wav(clip.name);
+		clip.lengthBeats = (float)placed.length_beats;
+		clip.offsetBeats = 0;
+		clip.sourceBeats = (float)placed.source_beats;
+		clip.channels = placed.channels > 0 ? placed.channels : 1;
+		clip.scaleAmplitude = 1.f;
+		clip.peakId = peaks_load(placed.path[0],
+			placed.path[1][0] != '\0' ? placed.path[1] : NULL);
+		ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "transpose-region") == 0 || strcmp(action, "quantize-region") == 0
+		|| strcmp(action, "legatize-region") == 0) {
+		int track = fSong.selectedTrack;
+		if (fSong.selectedClip >= 0 && fSong.selectedClip < (int)fSong.clips.size()) {
+			int clipTrack = fSong.clips[(size_t)fSong.selectedClip].track;
+			if (clipTrack >= 0 && clipTrack < (int)fSong.tracks.size()
+				&& fSong.tracks[(size_t)clipTrack].midi)
+				track = clipTrack;
+		}
+		if (track < 0 || track >= (int)fSong.tracks.size()
+			|| !fSong.tracks[(size_t)track].midi) {
+			fprintf(stderr, "engine: midi refused\n");
+			return;
+		}
+		int op = 0;
+		float amount = 1.f;
+		if (strcmp(action, "quantize-region") == 0) {
+			op = 1;
+			amount = fSong.snapBeats > 0.01f ? fSong.snapBeats : 1.f;
+		} else if (strcmp(action, "legatize-region") == 0)
+			op = 2;
+		if (!engine_edit_midi(fSong.tracks[(size_t)track].name.String(), op, amount))
+			return;
+		for (size_t i = fSong.notes.size(); i > 0; i--) {
+			if (fSong.notes[i - 1].track == track)
+				fSong.notes.erase(fSong.notes.begin() + (int)(i - 1));
+		}
+		int notes = engine_note_count();
+		for (int i = 0; i < notes; i++) {
+			EngineNote item;
+			if (!engine_note(i, &item) || item.track != track)
+				continue;
+			MidiNote note;
+			note.track = item.track;
+			note.pitch = item.pitch;
+			note.startBeat = item.start;
+			note.lengthBeats = item.length;
+			note.velocity = item.velocity;
+			fSong.notes.push_back(note);
+		}
+		NoteDirty();
+		InvalidateSong();
+		return;
+	}
 	if (strcmp(action, "nudge-playhead-forward") == 0) {
 		Nudge(1);
 		return;
@@ -2780,6 +3056,8 @@ MainWindow::MessageReceived(BMessage* message)
 			note.lengthBeats = length;
 			note.velocity = clamp_int((int)velocity, 1, 127);
 			fSong.notes.push_back(note);
+			engine_add_midi_note(fSong.tracks[(size_t)track].name.String(),
+				note.pitch, note.startBeat, note.lengthBeats, note.velocity);
 			NoteDirty();
 			break;
 		}
@@ -2796,6 +3074,11 @@ MainWindow::MessageReceived(BMessage* message)
 				if (note.track == (int)track && note.pitch == (int)pitch
 					&& fabsf(note.startBeat - start) < 0.01f) {
 					PushUndo();
+					if (track >= 0 && track < (int)fSong.tracks.size()) {
+						engine_delete_midi_note(
+							fSong.tracks[(size_t)track].name.String(),
+							note.pitch, note.startBeat);
+					}
 					fSong.notes.erase(fSong.notes.begin() + i);
 					NoteDirty();
 					break;
@@ -2826,6 +3109,8 @@ MainWindow::MessageReceived(BMessage* message)
 				fOptionsDialog = NULL;
 			else if (ptr == fMidiDialog)
 				fMidiDialog = NULL;
+			else if (ptr == fConnectionDialog)
+				fConnectionDialog = NULL;
 			break;
 		}
 		case kMsgUndo:
@@ -3049,6 +3334,11 @@ MainWindow::Stop()
 	if (fTransport != NULL)
 		fTransport->InvalidateRoll();
 	InvalidatePlayhead(fSong.playhead, fSong.playhead);
+	if (engine_record_finished()) {
+		LoadArrangement();
+		SyncDirty();
+		InvalidateSong();
+	}
 }
 
 void
@@ -3745,6 +4035,7 @@ MainWindow::LoadArrangement()
 	fSong.clips.clear();
 	fSong.sections.clear();
 	fSong.notes.clear();
+	fSong.autos.clear();
 	fSong.playhead = 0;
 	fSong.loop = false;
 	fSong.selectedTrack = tracks > 0 ? 0 : -1;
@@ -3836,7 +4127,7 @@ MainWindow::LoadArrangement()
 			clip.lengthBeats = 0.05f;
 		clip.name = region.name[0] != '\0' ? region.name : "Audio";
 		clip.color = fSong.tracks[region.track].color;
-		clip.audio = true;
+		clip.audio = region.channels > 0;
 		clip.muted = region.muted != 0;
 		clip.regionId = region.id;
 		clip.scaleAmplitude = region.scale == 0.f ? 1.f : region.scale;
@@ -3887,8 +4178,39 @@ MainWindow::LoadArrangement()
 	engine_output_label(fSong.master.name.String(), wired, (int)sizeof(wired));
 	if (wired[0] != '\0')
 		fSong.master.output = wired;
+	int notes = engine_note_count();
+	for (int i = 0; i < notes; i++) {
+		EngineNote item;
+		if (!engine_note(i, &item))
+			continue;
+		if (item.track < 0 || item.track >= (int)fSong.tracks.size())
+			continue;
+		MidiNote note;
+		note.track = item.track;
+		note.pitch = item.pitch;
+		note.startBeat = item.start;
+		note.lengthBeats = item.length;
+		note.velocity = item.velocity;
+		fSong.notes.push_back(note);
+	}
+	int autos = engine_auto_count();
+	for (int i = 0; i < autos; i++) {
+		EngineAuto item;
+		if (!engine_auto(i, &item))
+			continue;
+		if (item.track < 0 || item.track >= (int)fSong.tracks.size())
+			continue;
+		AutoPoint point;
+		point.track = item.track;
+		point.kind = item.kind;
+		point.beat = item.beat;
+		point.value = item.value;
+		fSong.autos.push_back(point);
+	}
 	fSong.hasMaster = true;
 	MarkClean();
+	fprintf(stderr, "ui: notes %d autos %d\n",
+		(int)fSong.notes.size(), (int)fSong.autos.size());
 	fprintf(stderr, "ui: arrangement %d tracks %d clips height %.0f\n",
 		(int)fSong.tracks.size(), (int)fSong.clips.size(), fSong.trackHeight);
 }
@@ -3944,6 +4266,47 @@ MainWindow::AddPlacedClip(int track, float beat, const EnginePlacement& placed)
 	fSong.clips.push_back(clip);
 	fSong.selectedTrack = track;
 	fSong.selectedClip = (int)fSong.clips.size() - 1;
+}
+
+void
+MainWindow::AddAutoPoint(int track, float beat, float value)
+{
+	if (track < 0 || track >= (int)fSong.tracks.size())
+		return;
+	if (beat < 0.f)
+		beat = 0.f;
+	if (value < 0.f)
+		value = 0.f;
+	if (value > 1.f)
+		value = 1.f;
+	PushUndo();
+	AutoPoint point;
+	point.track = track;
+	point.kind = 0;
+	point.beat = beat;
+	point.value = value;
+	fSong.autos.push_back(point);
+	fprintf(stderr, "ui: auto %d %.2f %.2f\n", track, beat, value);
+	CommitEdit();
+}
+
+void
+MainWindow::PaintClip(int track, float beat)
+{
+	if (track < 0 || track >= (int)fSong.tracks.size())
+		return;
+	if (fSong.tracks[(size_t)track].midi) {
+		fprintf(stderr, "engine: paint refused, midi\n");
+		return;
+	}
+	double beats = fSong.beatsPerBar > 0 ? (double)fSong.beatsPerBar : 1.0;
+	Song before = fSong;
+	EnginePlacement placed;
+	if (!engine_paint(fSong.tracks[(size_t)track].name.String(), beat, beats,
+		&placed))
+		return;
+	AddPlacedClip(track, beat, placed);
+	ApplyEdit(before);
 }
 
 void
@@ -4009,6 +4372,17 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		position, relative))
 		return;
 	LoadArrangement();
+	int picked = track_named(fSong, name);
+	if (picked < 0 && name != NULL && name[0] != '\0') {
+		size_t length = strlen(name);
+		for (int i = 0; i < (int)fSong.tracks.size(); i++) {
+			const char* got = fSong.tracks[(size_t)i].name.String();
+			if (strncmp(got, name, length) == 0)
+				picked = i;
+		}
+	}
+	if (picked >= 0)
+		fSong.selectedTrack = picked;
 	InvalidateSong();
 }
 
