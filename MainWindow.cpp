@@ -539,9 +539,11 @@ MainWindow::HandleMenuAction(const char* action)
 		if (index < 0 || index >= (int)fSong.tracks.size())
 			return;
 		Track& track = fSong.tracks[index];
-		if (strcmp(action, "track-record-enable-toggle") == 0)
+		if (strcmp(action, "track-record-enable-toggle") == 0) {
 			track.rec = !track.rec;
-		else if (strcmp(action, "track-solo-toggle") == 0) {
+			if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
+				track.rec = !track.rec;
+		} else if (strcmp(action, "track-solo-toggle") == 0) {
 			track.solo = !track.solo;
 			if (!engine_set_solo(track.name.String(), track.solo ? 1 : 0))
 				track.solo = !track.solo;
@@ -2491,6 +2493,26 @@ MainWindow::MessageReceived(BMessage* message)
 					track.insert[slot].String(), pos);
 			}
 			NoteDirty();
+			InvalidateSong();
+			break;
+		}
+		case kMsgSetRec:
+		{
+			const char* name = message->FindString("name");
+			int32 on = 1;
+			message->FindInt32("on", &on);
+			if (name == NULL || name[0] == '\0')
+				break;
+			int index = track_named(fSong, name);
+			if (index >= 0) {
+				Track& track = fSong.tracks[(size_t)index];
+				bool was = track.rec;
+				track.rec = on != 0;
+				if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
+					track.rec = was;
+				fSong.selectedTrack = index;
+			} else
+				engine_set_rec(name, on != 0 ? 1 : 0);
 			InvalidateSong();
 			break;
 		}
