@@ -585,7 +585,8 @@ MainWindow::HandleMenuAction(const char* action)
 		fConnectionDialog = show_connection_matrix(BMessenger(this), Frame());
 		return;
 	}
-	if (strcmp(action, "show-touched-automation") == 0) {
+	if (strcmp(action, "show-touched-automation") == 0
+		|| strcmp(action, "toggle-all-existing-automation") == 0) {
 		fSong.showAuto = !fSong.showAuto;
 		fprintf(stderr, "ui: automation %s\n", fSong.showAuto ? "on" : "off");
 		InvalidateSong();
@@ -615,18 +616,27 @@ MainWindow::HandleMenuAction(const char* action)
 		PaintClip(track, fSong.Snap(fSong.playhead));
 		return;
 	}
-	if (strcmp(action, "auto-point") == 0) {
+	if (strcmp(action, "auto-point") == 0
+		|| strcmp(action, "auto-point-pan") == 0
+		|| strcmp(action, "auto-point-plugin") == 0) {
 		int track = fSong.selectedTrack;
 		if (track < 0 || track >= (int)fSong.tracks.size())
 			return;
+		int kind = 0;
+		if (strcmp(action, "auto-point-pan") == 0)
+			kind = 1;
+		else if (strcmp(action, "auto-point-plugin") == 0)
+			kind = 2;
 		int count = 0;
 		for (size_t i = 0; i < fSong.autos.size(); i++) {
-			if (fSong.autos[i].track == track && fSong.autos[i].kind == 0)
+			if (fSong.autos[i].track == track && fSong.autos[i].kind == kind)
 				count++;
 		}
 		float beat = 1.f + (float)count * 4.f;
 		float value = count == 0 ? 0.85f : 0.4f;
-		AddAutoPoint(track, beat, value);
+		if (kind == 1)
+			value = value * 2.f - 1.f;
+		AddAutoPoint(track, beat, value, kind);
 		return;
 	}
 	if (strcmp(action, "reverse-region") == 0 || strcmp(action, "pitch-shift-region") == 0
@@ -1941,6 +1951,10 @@ MainWindow::BuildMenus()
 	BMenu* automation = new BMenu("Automation");
 	add_action(automation, "Toggle All Existing Automation",
 		"toggle-all-existing-automation", kMsgMenuAction);
+	add_action(automation, "Add Gain Point", "auto-point", kMsgMenuAction);
+	add_action(automation, "Add Pan Point", "auto-point-pan", kMsgMenuAction);
+	add_action(automation, "Add Plugin Point", "auto-point-plugin",
+		kMsgMenuAction);
 	view->AddItem(automation);
 	view->AddSeparatorItem();
 	BMenu* primary = new BMenu("Primary Clock");
@@ -4269,24 +4283,33 @@ MainWindow::AddPlacedClip(int track, float beat, const EnginePlacement& placed)
 }
 
 void
-MainWindow::AddAutoPoint(int track, float beat, float value)
+MainWindow::AddAutoPoint(int track, float beat, float value, int kind)
 {
 	if (track < 0 || track >= (int)fSong.tracks.size())
 		return;
+	if (kind < 0 || kind > 2)
+		kind = 0;
 	if (beat < 0.f)
 		beat = 0.f;
-	if (value < 0.f)
-		value = 0.f;
-	if (value > 1.f)
-		value = 1.f;
+	if (kind == 1) {
+		if (value < -1.f)
+			value = -1.f;
+		if (value > 1.f)
+			value = 1.f;
+	} else {
+		if (value < 0.f)
+			value = 0.f;
+		if (value > 1.f)
+			value = 1.f;
+	}
 	PushUndo();
 	AutoPoint point;
 	point.track = track;
-	point.kind = 0;
+	point.kind = kind;
 	point.beat = beat;
 	point.value = value;
 	fSong.autos.push_back(point);
-	fprintf(stderr, "ui: auto %d %.2f %.2f\n", track, beat, value);
+	fprintf(stderr, "ui: auto %d kind %d %.2f %.2f\n", track, kind, beat, value);
 	CommitEdit();
 }
 
@@ -4350,26 +4373,37 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		name = "Audio";
 	bool wantInstrument = instrument != NULL && instrument[0] != '\0'
 		&& strcmp(instrument, "None") != 0;
-	if (type == 1 || type == 3 || wantInstrument) {
-		fprintf(stderr, "engine: route refused, midi\n");
+	if (wantInstrument) {
+		fprintf(stderr, "engine: route refused, instrument\n");
 		return;
 	}
-	if (type != 0 && type != 2) {
+	if (type == 3 || type == 4 || type == 5) {
 		fprintf(stderr, "engine: route refused\n");
 		return;
 	}
-	if (channels < 1)
-		channels = 2;
-	else if (channels > 2)
-		channels = 2;
+	if (type != 0 && type != 1 && type != 2) {
+		fprintf(stderr, "engine: route refused\n");
+		return;
+	}
+	if (type != 1) {
+		if (channels < 1)
+			channels = 2;
+		else if (channels > 2)
+			channels = 2;
+	}
 	if (fPlaying)
 		Stop();
 	const char* relative = NULL;
 	if (fSong.selectedTrack >= 0
 		&& fSong.selectedTrack < (int)fSong.tracks.size())
 		relative = fSong.tracks[(size_t)fSong.selectedTrack].name.String();
-	if (!engine_add_audio_route(name, channels, count, type == 2 ? 1 : 0,
-		position, relative))
+	bool added = false;
+	if (type == 1)
+		added = engine_add_midi_track(name, count, position, relative);
+	else
+		added = engine_add_audio_route(name, channels, count, type == 2 ? 1 : 0,
+			position, relative);
+	if (!added)
 		return;
 	LoadArrangement();
 	int picked = track_named(fSong, name);
