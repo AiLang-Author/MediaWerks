@@ -2516,6 +2516,31 @@ MainWindow::MessageReceived(BMessage* message)
 			InvalidateSong();
 			break;
 		}
+		case kMsgSetSend:
+		{
+			const char* name = message->FindString("name");
+			const char* dest = message->FindString("dest");
+			int32 slot = 0;
+			message->FindInt32("slot", &slot);
+			if (name == NULL || name[0] == '\0')
+				break;
+			if (dest == NULL)
+				dest = "Off";
+			int index = track_named(fSong, name);
+			if (index >= 0 && slot >= 0 && slot < 2) {
+				Track& track = fSong.tracks[(size_t)index];
+				BString was = track.send[slot];
+				track.send[slot] = (dest[0] == '\0' || strcmp(dest, "Off") == 0)
+					? "" : dest;
+				if (!engine_set_send(track.name.String(), (int)slot,
+					track.send[slot].String()))
+					track.send[slot] = was;
+				fSong.selectedTrack = index;
+			} else
+				engine_set_send(name, (int)slot, dest);
+			InvalidateSong();
+			break;
+		}
 		case kMsgSetInsertPower:
 		{
 			const char* name = message->FindString("name");
@@ -3785,6 +3810,13 @@ MainWindow::LoadArrangement()
 				track.name.String(), slot, track.insert[slot].String(),
 				track.knob[slot][0],
 				track.insertOn[slot] ? "on" : "bypassed");
+		}
+		for (int slot = 0; slot < 2; slot++) {
+			if (info.send[slot][0] == '\0')
+				continue;
+			track.send[slot] = info.send[slot];
+			fprintf(stderr, "ui: send %s %d %s\n",
+				track.name.String(), slot + 1, track.send[slot].String());
 		}
 		fSong.tracks.push_back(track);
 	}
