@@ -73,7 +73,7 @@ bool engine_track(int index, EngineTrack* out);
 
 // Live strip. fader is the Studio One position (0.75 is 0 dB). pan is
 // -1..1. mute and solo are the route's own buttons, not solo-mute.
-// rec is read for the picture. input is the monitor button.
+// rec is the record-enable control. input is the monitor button.
 struct EngineStrip {
 	char	name[96];
 	float	fader;
@@ -98,6 +98,10 @@ bool engine_set_solo(const char* name, int on);
 // on selects MonitorInput. Off selects MonitorDisk. This does not open
 // a capture device and does not change the ALSA input.
 bool engine_set_monitor(const char* name, int on);
+// Writes rec_enable_control. A bus or the master has none, and the
+// call returns false so the button can stay put. This does not open
+// ALSA capture and does not change the input device.
+bool engine_set_rec(const char* name, int on);
 // A fatal engine error used to park the calling thread. The handler
 // runs instead, then the process exits so the window does not stay up.
 typedef void (*EngineCrashFn)(const char* text);

@@ -2499,6 +2499,47 @@ engine_set_solo(const char* name, int on)
 }
 
 bool
+engine_set_rec(const char* name, int on)
+{
+	// Record enable queues a realtime SessionEvent, same as mute.
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return true;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	std::shared_ptr<ARDOUR::Track> track
+		= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+	if (!track || !track->rec_enable_control()) {
+		fprintf(stderr, "engine: rec refused %s\n",
+			name != NULL ? name : "");
+		return false;
+	}
+	bool want = on != 0;
+	std::shared_ptr<ARDOUR::AutomationControl> control
+		= track->rec_enable_control();
+	bool held = (control->get_value() >= 0.5) == want;
+	if (!held)
+		control->set_value(want ? 1.0 : 0.0, PBD::Controllable::NoGroup);
+	std::string device = "none";
+	size_t capture = 0;
+	ARDOUR::AudioEngine* audio = ARDOUR::AudioEngine::instance();
+	if (audio != NULL) {
+		std::shared_ptr<ARDOUR::AudioBackend> backend = audio->current_backend();
+		if (backend && !backend->input_device_name().empty())
+			device = backend->input_device_name();
+		std::vector<std::string> inputs;
+		audio->get_physical_inputs(ARDOUR::DataType::AUDIO, inputs);
+		capture = inputs.size();
+		for (size_t i = 0; i < inputs.size(); i++)
+			fprintf(stderr, "engine: capture port %s\n", inputs[i].c_str());
+	}
+	fprintf(stderr, "engine: rec %s %d input %s capture %zu%s\n",
+		route->name().c_str(), want ? 1 : 0, device.c_str(), capture,
+		held ? " held" : "");
+	return true;
+}
+
+bool
 engine_set_monitor(const char* name, int on)
 {
 	ensure_pool();
