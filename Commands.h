@@ -48,6 +48,7 @@ enum {
 	kMsgSetInsert		= 'insn',
 	kMsgSetInsertParam	= 'iprm',
 	kMsgSetInsertPower	= 'ipow',
+	kMsgSetRec			= 'reca',
 	kMsgPropertiesResult = 'prrs',
 	kMsgSongSetupResult	= 'snrs',
 	kMsgOptionsResult	= 'optr',

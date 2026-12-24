@@ -232,8 +232,11 @@ TrackListView::MouseDown(BPoint where)
 				track.solo = !track.solo;
 				if (!engine_set_solo(track.name.String(), track.solo ? 1 : 0))
 					track.solo = !track.solo;
-			} else if (b == kBtnRec)
+			} else if (b == kBtnRec) {
 				track.rec = !track.rec;
+				if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
+					track.rec = !track.rec;
+			}
 			else {
 				track.input = !track.input;
 				if (!engine_set_monitor(track.name.String(), track.input ? 1 : 0))

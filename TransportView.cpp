@@ -5,6 +5,7 @@
 #include <Window.h>
 
 #include "Commands.h"
+#include "Engine.h"
 #include "Ui.h"
 
 TransportView::TransportView(Studio* studio)
@@ -189,8 +190,10 @@ TransportView::MouseDown(BPoint where)
 	if (ButtonRect(3).Contains(where)) {
 		if (song.selectedTrack >= 0
 			&& song.selectedTrack < (int)song.tracks.size()) {
-			song.tracks[song.selectedTrack].rec
-				= !song.tracks[song.selectedTrack].rec;
+			Track& track = song.tracks[song.selectedTrack];
+			track.rec = !track.rec;
+			if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
+				track.rec = !track.rec;
 			fStudio->InvalidateSong();
 		}
 		return;
