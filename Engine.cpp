@@ -71,6 +71,8 @@
 #include "ardour/midi_source.h"
 #include "ardour/plugin.h"
 #include "ardour/track.h"
+#include "ardour/vca.h"
+#include "ardour/vca_manager.h"
 #include "ardour/vst_types.h"
 
 #include "evoral/Note.h"
@@ -236,6 +238,34 @@ samples_to_beats(double samples)
 	return samples * gBpm / (60.0 * (double)gRate);
 }
 
+// A MIDI bus is constructed as DataType::AUDIO and then given MIDI ports,
+// so data_type() does not mark it. The presentation flag does.
+bool
+arrange_route(const std::shared_ptr<ARDOUR::Route>& route, int* midi, int* bus)
+{
+	if (!route)
+		return false;
+	std::shared_ptr<ARDOUR::Track> asTrack
+		= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+	ARDOUR::PresentationInfo::Flag flags = route->presentation_info().flags();
+	bool midiBus = !asTrack
+		&& (flags & ARDOUR::PresentationInfo::MidiBus) != 0;
+	bool foldback = !asTrack
+		&& (flags & ARDOUR::PresentationInfo::FoldbackBus) != 0;
+	bool audioBus = !asTrack
+		&& (flags & ARDOUR::PresentationInfo::AudioBus) != 0;
+	if (!asTrack && !audioBus && !midiBus && !foldback)
+		return false;
+	if (midi != NULL) {
+		bool isMidi = midiBus
+			|| (asTrack && route->data_type() != ARDOUR::DataType::AUDIO);
+		*midi = isMidi ? 1 : 0;
+	}
+	if (bus != NULL)
+		*bus = asTrack ? 0 : 1;
+	return true;
+}
+
 void
 collect_arrangement(ARDOUR::Session* session, int rate)
 {
@@ -257,6 +287,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 	struct Ordered {
 		int order;
 		std::shared_ptr<ARDOUR::Route> route;
+		std::shared_ptr<ARDOUR::VCA> vca;
 	};
 	std::vector<Ordered> ordered;
 	std::shared_ptr<ARDOUR::RouteList const> list = session->get_routes();
@@ -266,12 +297,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 				continue;
 			if (route->is_master() || route->is_auditioner() || route->is_monitor())
 				continue;
-			std::shared_ptr<ARDOUR::Track> asTrack
-				= std::dynamic_pointer_cast<ARDOUR::Track>(route);
-			bool audioBus = !asTrack
-				&& (route->presentation_info().flags()
-					& ARDOUR::PresentationInfo::AudioBus) != 0;
-			if (!asTrack && !audioBus)
+			if (!arrange_route(route, NULL, NULL))
 				continue;
 			Ordered item;
 			item.order = (int)route->presentation_info().order();
@@ -279,23 +305,40 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 			ordered.push_back(item);
 		}
 	}
+	ARDOUR::VCAList vcas = session->vca_manager().vcas();
+	for (auto const& vca : vcas) {
+		if (!vca)
+			continue;
+		Ordered item;
+		item.order = (int)vca->presentation_info().order();
+		item.vca = vca;
+		ordered.push_back(item);
+	}
 	std::sort(ordered.begin(), ordered.end(),
 		[](const Ordered& a, const Ordered& b) { return a.order < b.order; });
 
 	for (size_t t = 0; t < ordered.size(); t++) {
+		if (ordered[t].vca && !ordered[t].route) {
+			EngineTrack info;
+			memset(&info, 0, sizeof(info));
+			copy_text(info.name, sizeof(info.name), ordered[t].vca->name());
+			info.bus = 1;
+			info.channels = 0;
+			gTracks.push_back(info);
+			continue;
+		}
 		std::shared_ptr<ARDOUR::Route> route = ordered[t].route;
+		int midi = 0;
+		int bus = 0;
+		if (!arrange_route(route, &midi, &bus))
+			continue;
 		std::shared_ptr<ARDOUR::Track> track
 			= std::dynamic_pointer_cast<ARDOUR::Track>(route);
-		bool audioBus = !track
-			&& (route->presentation_info().flags()
-				& ARDOUR::PresentationInfo::AudioBus) != 0;
-		if (!track && !audioBus)
-			continue;
 		EngineTrack info;
 		memset(&info, 0, sizeof(info));
 		copy_text(info.name, sizeof(info.name), route->name());
-		info.midi = route->data_type() != ARDOUR::DataType::AUDIO;
-		info.bus = audioBus ? 1 : 0;
+		info.midi = midi;
+		info.bus = bus;
 		int channels = (int)route->n_outputs().n_audio();
 		if (channels < 1)
 			channels = 1;
@@ -1305,6 +1348,28 @@ find_plug(const EnginePlug& want)
 	return std::shared_ptr<ARDOUR::PluginInfo>();
 }
 
+std::shared_ptr<ARDOUR::PluginInfo>
+instrument_named(const char* name)
+{
+	if (name == NULL || name[0] == '\0')
+		return std::shared_ptr<ARDOUR::PluginInfo>();
+	const int formats[] = {
+		kFormatLv2, kFormatVst3, kFormatVst2, kFormatLadspa
+	};
+	for (int format : formats) {
+		const ARDOUR::PluginInfoList* list = plugs_for(format);
+		if (list == NULL)
+			continue;
+		for (auto const& info : *list) {
+			if (!info || !info->is_instrument())
+				continue;
+			if (info->name == name)
+				return info;
+		}
+	}
+	return std::shared_ptr<ARDOUR::PluginInfo>();
+}
+
 bool
 input_control(const std::shared_ptr<ARDOUR::Plugin>& plugin, int index,
 	uint32_t* id, ARDOUR::ParameterDescriptor* desc)
@@ -1482,6 +1547,21 @@ route_named(ARDOUR::Session* session, const std::string& name)
 			return route;
 	}
 	return std::shared_ptr<ARDOUR::Route>();
+}
+
+bool
+route_takes_instrument(const std::shared_ptr<ARDOUR::Route>& route)
+{
+	if (!route)
+		return false;
+	ARDOUR::PresentationInfo::Flag flags = route->presentation_info().flags();
+	if ((flags & ARDOUR::PresentationInfo::MidiTrack) != 0)
+		return true;
+	if ((flags & ARDOUR::PresentationInfo::MidiBus) != 0)
+		return true;
+	if (route->data_type() == ARDOUR::DataType::MIDI)
+		return true;
+	return route->n_inputs().n_midi() > 0;
 }
 
 std::shared_ptr<ARDOUR::Route>
@@ -1871,7 +1951,7 @@ engine_set_inserts(const char* track, const EnginePlug* plugs, int count)
 				want.name, track, want.path[0] != '\0' ? want.path : want.uid);
 			continue;
 		}
-		if (info->is_instrument()) {
+		if (info->is_instrument() && !route_takes_instrument(route)) {
 			fprintf(stderr, "engine: insert %s on %s refused, instrument\n",
 				want.name, track);
 			continue;
@@ -3728,6 +3808,40 @@ engine_combine_regions(const char* id_a, const char* id_b, EnginePlacement* out)
 	}
 }
 
+static ARDOUR::PresentationInfo::order_t
+route_order(ARDOUR::Session* session, int position, const char* relative)
+{
+	ARDOUR::PresentationInfo::order_t order = ARDOUR::PresentationInfo::max_order;
+	if (position == 0)
+		return 0;
+	if (position != 1 && position != 2)
+		return order;
+	std::shared_ptr<ARDOUR::Route> anchor = route_named(session,
+		relative != NULL ? relative : "");
+	if (!anchor)
+		return order;
+	order = anchor->presentation_info().order();
+	if (position == 2 && order < ARDOUR::PresentationInfo::max_order)
+		order = order + 1;
+	return order;
+}
+
+static bool
+take_instrument(const char* name, std::shared_ptr<ARDOUR::PluginInfo>* out)
+{
+	if (out == NULL)
+		return false;
+	out->reset();
+	if (name == NULL || name[0] == '\0' || strcmp(name, "None") == 0)
+		return true;
+	*out = instrument_named(name);
+	if (!*out) {
+		fprintf(stderr, "engine: insert %s unknown\n", name);
+		return false;
+	}
+	return true;
+}
+
 bool
 engine_add_audio_route(const char* name, int channels, int count, int bus,
 	int position, const char* relative)
@@ -3756,20 +3870,8 @@ engine_add_audio_route(const char* name, int channels, int count, int bus,
 	}
 	try {
 		Temporal::TempoMap::fetch();
-		ARDOUR::PresentationInfo::order_t order
-			= ARDOUR::PresentationInfo::max_order;
-		if (position == 0)
-			order = 0;
-		else if (position == 1 || position == 2) {
-			std::shared_ptr<ARDOUR::Route> anchor = route_named(session,
-				relative != NULL ? relative : "");
-			if (anchor) {
-				order = anchor->presentation_info().order();
-				if (position == 2
-					&& order < ARDOUR::PresentationInfo::max_order)
-					order = order + 1;
-			}
-		}
+		ARDOUR::PresentationInfo::order_t order = route_order(session,
+			position, relative);
 		std::shared_ptr<ARDOUR::RouteGroup> group;
 		std::string made;
 		if (bus) {
@@ -3824,8 +3926,17 @@ engine_remove_route(const char* name)
 	try {
 		std::shared_ptr<ARDOUR::Route> route = route_named(session, name);
 		if (!route) {
-			fprintf(stderr, "engine: route remove refused %s\n", name);
-			return false;
+			std::shared_ptr<ARDOUR::VCA> vca
+				= session->vca_manager().vca_by_name(name);
+			if (!vca) {
+				fprintf(stderr, "engine: route remove refused %s\n", name);
+				return false;
+			}
+			std::string kept = vca->name();
+			session->vca_manager().remove_vca(vca);
+			collect_arrangement(session, gRate);
+			fprintf(stderr, "engine: route %s remove\n", kept.c_str());
+			return true;
 		}
 		session->remove_route(route);
 		collect_arrangement(session, gRate);
@@ -4131,7 +4242,8 @@ midi_region_on(ARDOUR::Session* session, const std::shared_ptr<ARDOUR::Track>& t
 }
 
 bool
-engine_add_midi_track(const char* name, int count, int position, const char* relative)
+engine_add_midi_track(const char* name, int count, int position,
+	const char* relative, const char* instrument)
 {
 	if (name == NULL || name[0] == '\0' || !engine_ok()) {
 		fprintf(stderr, "engine: route refused, midi\n");
@@ -4141,6 +4253,9 @@ engine_add_midi_track(const char* name, int count, int position, const char* rel
 		count = 1;
 	if (count > 32)
 		count = 32;
+	std::shared_ptr<ARDOUR::PluginInfo> plug;
+	if (!take_instrument(instrument, &plug))
+		return false;
 	ensure_pool();
 	ARDOUR::Session* session = ready_session();
 	if (session == NULL) {
@@ -4149,31 +4264,159 @@ engine_add_midi_track(const char* name, int count, int position, const char* rel
 	}
 	try {
 		Temporal::TempoMap::fetch();
-		ARDOUR::PresentationInfo::order_t order = ARDOUR::PresentationInfo::max_order;
-		if (position == 0)
-			order = 0;
-		else if (position == 1 || position == 2) {
-			std::shared_ptr<ARDOUR::Route> anchor = route_named(session,
-				relative != NULL ? relative : "");
-			if (anchor) {
-				order = anchor->presentation_info().order();
-				if (position == 2 && order < ARDOUR::PresentationInfo::max_order)
-					order = order + 1;
-			}
-		}
-		std::shared_ptr<ARDOUR::PluginInfo> instrument;
+		ARDOUR::PresentationInfo::order_t order = route_order(session,
+			position, relative);
 		std::shared_ptr<ARDOUR::RouteGroup> group;
 		std::list<std::shared_ptr<ARDOUR::MidiTrack> > made
 			= session->new_midi_track(
 				ARDOUR::ChanCount(ARDOUR::DataType::MIDI, 1),
 				ARDOUR::ChanCount(ARDOUR::DataType::MIDI, 1),
-				true, instrument, NULL, group, (uint32_t)count, name, order,
+				true, plug, NULL, group, (uint32_t)count, name, order,
 				ARDOUR::Normal, false);
 		if (made.empty() || !made.front()) {
 			fprintf(stderr, "engine: route failed\n");
 			return false;
 		}
 		fprintf(stderr, "engine: route %s midi\n", made.front()->name().c_str());
+		collect_arrangement(session, gRate);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: route failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: route failed\n");
+		return false;
+	}
+}
+
+bool
+engine_add_midi_bus(const char* name, int count, int position,
+	const char* relative, const char* instrument)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	if (count < 1)
+		count = 1;
+	if (count > 32)
+		count = 32;
+	std::shared_ptr<ARDOUR::PluginInfo> plug;
+	if (!take_instrument(instrument, &plug))
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::PresentationInfo::order_t order = route_order(session,
+			position, relative);
+		std::shared_ptr<ARDOUR::RouteGroup> group;
+		ARDOUR::RouteList made = session->new_midi_route(group, (uint32_t)count,
+			name, true, plug, NULL, ARDOUR::PresentationInfo::MidiBus, order);
+		if (made.empty() || !made.front()) {
+			fprintf(stderr, "engine: route failed\n");
+			return false;
+		}
+		fprintf(stderr, "engine: route %s midi bus\n", made.front()->name().c_str());
+		collect_arrangement(session, gRate);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: route failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: route failed\n");
+		return false;
+	}
+}
+
+bool
+engine_add_vca(const char* name, int count, int position, const char* relative)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	if (count < 1)
+		count = 1;
+	if (count > 32)
+		count = 32;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::PresentationInfo::order_t order = route_order(session,
+			position, relative);
+		ARDOUR::VCAList made = session->vca_manager().create_vca(
+			(uint32_t)count, name);
+		if (made.empty() || !made.front()) {
+			fprintf(stderr, "engine: route failed\n");
+			return false;
+		}
+		if (order != ARDOUR::PresentationInfo::max_order) {
+			ARDOUR::PresentationInfo::order_t at = order;
+			for (auto const& vca : made) {
+				if (!vca)
+					continue;
+				vca->set_presentation_order(at);
+				if (at < ARDOUR::PresentationInfo::max_order)
+					at = at + 1;
+			}
+		}
+		fprintf(stderr, "engine: route %s vca\n", made.front()->name().c_str());
+		collect_arrangement(session, gRate);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: route failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: route failed\n");
+		return false;
+	}
+}
+
+bool
+engine_add_foldback(const char* name, int channels, int count, int position,
+	const char* relative)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	if (channels < 1)
+		channels = 2;
+	if (channels > 2)
+		channels = 2;
+	if (count < 1)
+		count = 1;
+	if (count > 32)
+		count = 32;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: route refused\n");
+		return false;
+	}
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::PresentationInfo::order_t order = route_order(session,
+			position, relative);
+		std::shared_ptr<ARDOUR::RouteGroup> group;
+		ARDOUR::RouteList made = session->new_audio_route(channels, channels,
+			group, (uint32_t)count, name, ARDOUR::PresentationInfo::FoldbackBus,
+			order);
+		if (made.empty() || !made.front()) {
+			fprintf(stderr, "engine: route failed\n");
+			return false;
+		}
+		fprintf(stderr, "engine: route %s foldback\n", made.front()->name().c_str());
 		collect_arrangement(session, gRate);
 		return true;
 	} catch (const std::exception& error) {
