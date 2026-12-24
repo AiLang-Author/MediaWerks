@@ -1,6 +1,7 @@
 #include "ArrangeView.h"
 
 #include <Bitmap.h>
+#include <InterfaceDefs.h>
 #include <Window.h>
 #include <cmath>
 #include <stdio.h>
@@ -426,43 +427,54 @@ ArrangeView::PaintArrange()
 				bottom = laneBottom;
 			fDraw->SetHighColor(ui_rgb(70, 70, 78));
 			fDraw->StrokeLine(BPoint(0, top), BPoint(bounds.Width(), top));
-			std::vector<const AutoPoint*> points;
-			for (size_t i = 0; i < song.autos.size(); i++) {
-				const AutoPoint& point = song.autos[i];
-				if (point.track == t && point.kind == 0)
-					points.push_back(&point);
-			}
-			for (size_t i = 1; i < points.size(); i++) {
-				const AutoPoint* held = points[i];
-				size_t j = i;
-				while (j > 0 && points[j - 1]->beat > held->beat) {
-					points[j] = points[j - 1];
-					j--;
+			float span = bottom - top;
+			if (span < 1.f)
+				span = 1.f;
+			for (int kind = 0; kind < 3; kind++) {
+				std::vector<const AutoPoint*> points;
+				for (size_t i = 0; i < song.autos.size(); i++) {
+					const AutoPoint& point = song.autos[i];
+					if (point.track == t && point.kind == kind)
+						points.push_back(&point);
 				}
-				points[j] = held;
-			}
-			fDraw->SetHighColor(ui_rgb(245, 205, 90));
-			for (size_t i = 0; i < points.size(); i++) {
-				float x = BeatToX(points[i]->beat);
-				float span = bottom - top;
-				if (span < 1.f)
-					span = 1.f;
-				float value = points[i]->value;
-				if (value < 0.f)
-					value = 0.f;
-				if (value > 1.f)
-					value = 1.f;
-				float y = bottom - value * span;
-				fDraw->FillEllipse(BRect(x - 2.f, y - 2.f, x + 2.f, y + 2.f));
-				if (i > 0) {
-					float x0 = BeatToX(points[i - 1]->beat);
-					float v0 = points[i - 1]->value;
-					if (v0 < 0.f)
-						v0 = 0.f;
-					if (v0 > 1.f)
-						v0 = 1.f;
-					float y0 = bottom - v0 * span;
-					fDraw->StrokeLine(BPoint(x0, y0), BPoint(x, y));
+				for (size_t i = 1; i < points.size(); i++) {
+					const AutoPoint* held = points[i];
+					size_t j = i;
+					while (j > 0 && points[j - 1]->beat > held->beat) {
+						points[j] = points[j - 1];
+						j--;
+					}
+					points[j] = held;
+				}
+				if (kind == 1)
+					fDraw->SetHighColor(ui_rgb(120, 180, 255));
+				else if (kind == 2)
+					fDraw->SetHighColor(ui_rgb(110, 210, 140));
+				else
+					fDraw->SetHighColor(ui_rgb(245, 205, 90));
+				for (size_t i = 0; i < points.size(); i++) {
+					float x = BeatToX(points[i]->beat);
+					float value = points[i]->value;
+					if (kind == 1)
+						value = (value + 1.f) * 0.5f;
+					if (value < 0.f)
+						value = 0.f;
+					if (value > 1.f)
+						value = 1.f;
+					float y = bottom - value * span;
+					fDraw->FillEllipse(BRect(x - 2.f, y - 2.f, x + 2.f, y + 2.f));
+					if (i > 0) {
+						float x0 = BeatToX(points[i - 1]->beat);
+						float v0 = points[i - 1]->value;
+						if (kind == 1)
+							v0 = (v0 + 1.f) * 0.5f;
+						if (v0 < 0.f)
+							v0 = 0.f;
+						if (v0 > 1.f)
+							v0 = 1.f;
+						float y0 = bottom - v0 * span;
+						fDraw->StrokeLine(BPoint(x0, y0), BPoint(x, y));
+					}
 				}
 			}
 		}
@@ -583,8 +595,23 @@ ArrangeView::MouseDown(BPoint where)
 				value = 0.f;
 			if (value > 1.f)
 				value = 1.f;
+			int kind = 0;
+			BMessage* current = Window() != NULL ? Window()->CurrentMessage() : NULL;
+			int32 buttons = 0;
+			int32 modifiers = 0;
+			if (current != NULL) {
+				current->FindInt32("buttons", &buttons);
+				current->FindInt32("modifiers", &modifiers);
+			}
+			// Right-click writes pan. Shift-click writes the first plugin knob.
+			if ((modifiers & B_SHIFT_KEY) != 0)
+				kind = 2;
+			else if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0)
+				kind = 1;
+			if (kind == 1)
+				value = value * 2.f - 1.f;
 			song.selectedTrack = track;
-			fStudio->AddAutoPoint(track, song.Snap(beat), value);
+			fStudio->AddAutoPoint(track, song.Snap(beat), value, kind);
 			return;
 		}
 	}
