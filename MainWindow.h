@@ -59,6 +59,8 @@ public:
 	virtual	void				CommitEdit();
 	virtual	void				Cut();
 	virtual	void				CombineClip(int index);
+	virtual	void				AddAutoPoint(int track, float beat, float value);
+	virtual	void				PaintClip(int track, float beat);
 			void				CopySelection();
 			void				CutSelection();
 			void				PasteClipboard();
@@ -141,6 +143,7 @@ private:
 			BWindow*			fSongDialog;
 			BWindow*			fOptionsDialog;
 			BWindow*			fMidiDialog;
+			BWindow*			fConnectionDialog;
 			bool				fHasClipboard;
 			Clip				fClipboard;
 };

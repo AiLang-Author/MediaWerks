@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "Commands.h"
+#include "Engine.h"
 #include "Song.h"
 
 enum {
@@ -1494,6 +1495,105 @@ show_midi_editor(BMessenger target, BRect over, const Song& song, int track)
 	RollView* roll = new RollView(BRect(8, 8, 744, 480), target, track,
 		song.tracks[track].color, song.beatsPerBar, beat0, beat1, notes);
 	BWindow* window = new MidiWindow(over, target, title.String(), roll);
+	window->Show();
+	return window;
+}
+
+
+enum {
+	kMatrixPick = 'mxpk'
+};
+
+
+class ConnectionWindow : public BWindow {
+public:
+	ConnectionWindow(BRect frame, BMessenger target)
+		:
+		BWindow(frame, "Audio Connections", B_TITLED_WINDOW, kDialogFlags),
+		fTarget(target)
+	{
+		int tracks = engine_track_count();
+		float y = 8;
+		int rows = 0;
+		for (int i = 0; i < tracks && rows < 16; i++) {
+			EngineTrack info;
+			if (!engine_track(i, &info) || info.midi || info.channels < 1)
+				continue;
+			int channels = info.channels > 2 ? 2 : info.channels;
+			for (int ch = 0; ch < channels && rows < 16; ch++) {
+				EngineEnd ends[32];
+				int count = engine_input_choices(info.name, ch, ends, 32);
+				BMenu* menu = new BMenu("Input");
+				menu->SetRadioMode(true);
+				menu->SetLabelFromMarked(true);
+				const char* shown = "Off";
+				for (int end = 0; end < count; end++) {
+					BMessage* message = new BMessage(kMatrixPick);
+					message->AddString("name", info.name);
+					message->AddInt32("channel", ch);
+					message->AddString("port", ends[end].id);
+					BMenuItem* item = new BMenuItem(ends[end].label[0] != '\0'
+						? ends[end].label : "Off", message);
+					item->SetTarget(this);
+					if (ends[end].current) {
+						item->SetMarked(true);
+						shown = item->Label();
+					}
+					menu->AddItem(item);
+				}
+				char label[128];
+				snprintf(label, sizeof(label), "%.96s %d", info.name, ch + 1);
+				AddChild(new BMenuField(BRect(8, y, frame.Width() - 8, y + 22),
+					NULL, label, menu));
+				fprintf(stderr, "engine: matrix %s %d %s\n", info.name, ch + 1,
+					shown);
+				y += 28;
+				rows++;
+			}
+		}
+		if (rows == 0)
+			AddChild(new BStringView(BRect(8, 8, 320, 28), NULL, "No audio inputs"));
+		if (y < 36)
+			y = 36;
+		ResizeTo(frame.Width(), y + 12);
+		fprintf(stderr, "engine: matrix open\n");
+	}
+
+	bool QuitRequested()
+	{
+		fprintf(stderr, "engine: matrix close\n");
+		BMessage gone(kMsgDialogClosed);
+		gone.AddPointer("window", this);
+		fTarget.SendMessage(&gone);
+		return true;
+	}
+
+	void MessageReceived(BMessage* message)
+	{
+		if (message->what != kMatrixPick) {
+			BWindow::MessageReceived(message);
+			return;
+		}
+		const char* name = message->FindString("name");
+		const char* port = message->FindString("port");
+		int32 channel = 0;
+		message->FindInt32("channel", &channel);
+		if (port == NULL || port[0] == '\0')
+			port = "Off";
+		engine_set_input(name, (int)channel, port);
+		fprintf(stderr, "engine: matrix set %s %d %s\n",
+			name != NULL ? name : "", (int)channel + 1, port);
+	}
+
+private:
+	BMessenger	fTarget;
+};
+
+
+BWindow*
+show_connection_matrix(BMessenger target, BRect over)
+{
+	BWindow* window = new ConnectionWindow(center_frame(over, 460, 280), target);
 	window->Show();
 	return window;
 }
