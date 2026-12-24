@@ -429,13 +429,22 @@ log_master(ARDOUR::Session* session)
 	}
 }
 
-// ALSA "default" is the PipeWire plugin. ARDOUR_ALSA_DEVICE skips the hw
-// card scan. PIPEWIRE_RUNTIME_DIR is the root socket; this process's
-// XDG_RUNTIME_DIR has none. Debug 512 forces two channels. Never hw:1,11.
+// ALSA "default" is the PipeWire plugin. The socket belongs to the
+// signed-in user. ARDOUR_ALSA_DEVICE skips the hw card scan. Debug 512
+// forces two channels. Never hw:1,11.
 bool
 start_alsa(ARDOUR::AudioEngine* engine, float rate)
 {
-	setenv("PIPEWIRE_RUNTIME_DIR", "/run/user/0", 1);
+	char runtime[64];
+	const char* env = getenv("XDG_RUNTIME_DIR");
+	if (env != NULL && env[0] != '\0')
+		snprintf(runtime, sizeof(runtime), "%s", env);
+	else
+		snprintf(runtime, sizeof(runtime), "/run/user/%u",
+			(unsigned)geteuid());
+	setenv("XDG_RUNTIME_DIR", runtime, 0);
+	setenv("PIPEWIRE_RUNTIME_DIR", runtime, 1);
+	fprintf(stderr, "engine: pipewire runtime %s\n", runtime);
 	setenv("ARDOUR_ALSA_DEVICE", "default", 1);
 	setenv("ARDOUR_ALSA_DEBUG", "512", 1);
 
