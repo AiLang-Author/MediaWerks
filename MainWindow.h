@@ -77,7 +77,7 @@ private:
 			void				AttachMixer();
 			bool				DockContains(BPoint screen) const;
 			void				Nudge(float direction);
-			void				SetPlayhead(float beat);
+			void				SetPlayhead(float beat, bool locate = true);
 			void				ApplyEdit(const Song& before);
 			void				MarkClean();
 			void				SyncDirty();

@@ -494,6 +494,24 @@ start_roll_runner(MainWindow* window, BMessageRunner** runner, bool* playing,
 		transport->InvalidateRoll();
 }
 
+static void
+reload_marks(Song& song)
+{
+	song.marks.clear();
+	if (!engine_ok())
+		return;
+	int count = engine_mark_count();
+	for (int i = 0; i < count; i++) {
+		EngineMark item;
+		if (!engine_mark(i, &item))
+			continue;
+		Mark mark;
+		mark.name = item.name;
+		mark.beat = item.beat;
+		song.marks.push_back(mark);
+	}
+}
+
 void
 MainWindow::HandleMenuAction(const char* action)
 {
@@ -743,6 +761,36 @@ MainWindow::HandleMenuAction(const char* action)
 	}
 	if (strcmp(action, "nudge-playhead-backward") == 0) {
 		Nudge(-1);
+		return;
+	}
+	if (strcmp(action, "add-location-from-playhead") == 0) {
+		if (!engine_add_mark())
+			return;
+		reload_marks(fSong);
+		fprintf(stderr, "ui: marks %d\n", (int)fSong.marks.size());
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "remove-location-from-playhead") == 0) {
+		engine_remove_mark();
+		reload_marks(fSong);
+		fprintf(stderr, "ui: marks %d\n", (int)fSong.marks.size());
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "toggle-location-at-playhead") == 0) {
+		if (engine_remove_mark() == 0)
+			engine_add_mark();
+		reload_marks(fSong);
+		fprintf(stderr, "ui: marks %d\n", (int)fSong.marks.size());
+		InvalidateSong();
+		return;
+	}
+	if (strncmp(action, "goto-mark-", 10) == 0) {
+		float beat = 0;
+		if (!engine_goto_mark(atoi(action + 10), &beat))
+			return;
+		SetPlayhead(beat, false);
 		return;
 	}
 	if (strcmp(action, "playhead-forward-to-grid") == 0
@@ -3808,6 +3856,7 @@ MainWindow::ApplyHistory(const Song& state)
 		ReloadRegionBeats();
 	engine_sync_arrangement(fSong);
 	ApplyLoop();
+	reload_marks(fSong);
 	SyncDirty();
 	InvalidateSong();
 }
@@ -4012,6 +4061,7 @@ MainWindow::ClearArrangement()
 	fSong.lengthBars = 32;
 	fSong.keySignature = "C";
 	fSong.notes.clear();
+	fSong.marks.clear();
 	fSong.artist = "";
 	fSong.album = "";
 	fSong.genre = "";
@@ -4050,6 +4100,7 @@ MainWindow::LoadArrangement()
 	fSong.sections.clear();
 	fSong.notes.clear();
 	fSong.autos.clear();
+	fSong.marks.clear();
 	fSong.playhead = 0;
 	fSong.loop = false;
 	fSong.selectedTrack = tracks > 0 ? 0 : -1;
@@ -4221,6 +4272,7 @@ MainWindow::LoadArrangement()
 		point.value = item.value;
 		fSong.autos.push_back(point);
 	}
+	reload_marks(fSong);
 	fSong.hasMaster = true;
 	MarkClean();
 	fprintf(stderr, "ui: notes %d autos %d\n",
@@ -4512,13 +4564,13 @@ MainWindow::Nudge(float direction)
 }
 
 void
-MainWindow::SetPlayhead(float beat)
+MainWindow::SetPlayhead(float beat, bool locate)
 {
 	if (beat < 0)
 		beat = 0;
 	float previous = fSong.playhead;
 	fSong.playhead = beat;
-	if (engine_ok())
+	if (locate && engine_ok())
 		engine_locate_beats(beat);
 	if (fArrange != NULL) {
 		float head = beat * fSong.beatWidth;
