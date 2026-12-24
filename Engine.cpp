@@ -5330,6 +5330,191 @@ engine_set_punch(double start_beat, double end_beat, int on)
 	}
 }
 
+// User marks only. The session range, punch, and loop are not marks.
+static bool
+location_is_user_mark(const ARDOUR::Location* loc)
+{
+	return loc != NULL && loc->is_mark() && !loc->is_hidden()
+		&& !loc->is_session_range();
+}
+
+static void
+sorted_marks(ARDOUR::Session* session, std::vector<ARDOUR::Location*>* out)
+{
+	out->clear();
+	if (session == NULL || session->locations() == NULL)
+		return;
+	ARDOUR::Locations::LocationList list = session->locations()->list();
+	for (ARDOUR::Locations::LocationList::const_iterator it = list.begin();
+		it != list.end(); ++it) {
+		if (location_is_user_mark(*it))
+			out->push_back(*it);
+	}
+	std::sort(out->begin(), out->end(),
+		[](ARDOUR::Location* a, ARDOUR::Location* b) {
+			return a->start() < b->start();
+		});
+}
+
+static void
+fill_mark(const ARDOUR::Location* loc, EngineMark* out)
+{
+	memset(out, 0, sizeof(*out));
+	copy_text(out->name, sizeof(out->name), loc->name());
+	out->beat = (float)samples_to_beats((double)loc->start_sample());
+}
+
+int
+engine_mark_count()
+{
+	if (!engine_ok())
+		return 0;
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL)
+		return 0;
+	std::vector<ARDOUR::Location*> marks;
+	sorted_marks(session, &marks);
+	return (int)marks.size();
+}
+
+bool
+engine_mark(int index, EngineMark* out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	if (out == NULL || index < 0 || !engine_ok())
+		return false;
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL)
+		return false;
+	std::vector<ARDOUR::Location*> marks;
+	sorted_marks(session, &marks);
+	if (index >= (int)marks.size())
+		return false;
+	fill_mark(marks[(size_t)index], out);
+	return true;
+}
+
+bool
+engine_add_mark()
+{
+	if (!engine_ok())
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL || session->locations() == NULL)
+		return false;
+	ARDOUR::Location* location = NULL;
+	bool owned = false;
+	try {
+		Temporal::TempoMap::fetch();
+		Temporal::timepos_t where(session->audible_sample());
+		if (session->locations()->mark_at(where,
+			Temporal::timecnt_t((ARDOUR::samplepos_t)1),
+			ARDOUR::Location::IsMark) != NULL) {
+			fprintf(stderr, "engine: mark exists\n");
+			return true;
+		}
+		std::string name;
+		if (session->locations()->next_available_name(name, "mark") == 0
+			|| name.empty())
+			name = "mark";
+		location = new ARDOUR::Location(*session, where, where, name,
+			ARDOUR::Location::IsMark);
+		session->locations()->add(location, false);
+		owned = true;
+		float beat = (float)samples_to_beats((double)location->start_sample());
+		fprintf(stderr, "engine: mark add %s %.2f\n",
+			location->name().c_str(), beat);
+		return true;
+	} catch (const std::exception& error) {
+		if (!owned)
+			delete location;
+		fprintf(stderr, "engine: mark add failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		if (!owned)
+			delete location;
+		fprintf(stderr, "engine: mark add failed\n");
+		return false;
+	}
+}
+
+int
+engine_remove_mark()
+{
+	if (!engine_ok())
+		return 0;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL || session->locations() == NULL)
+		return 0;
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::samplepos_t at = session->audible_sample();
+		ARDOUR::Locations::LocationList found;
+		session->locations()->find_all_between(Temporal::timepos_t(at),
+			Temporal::timepos_t(at + (ARDOUR::samplepos_t)1), found,
+			ARDOUR::Location::Flags(0));
+		int removed = 0;
+		for (ARDOUR::Locations::LocationList::iterator it = found.begin();
+			it != found.end(); ++it) {
+			ARDOUR::Location* loc = *it;
+			if (!location_is_user_mark(loc))
+				continue;
+			std::string name = loc->name();
+			float beat = (float)samples_to_beats((double)loc->start_sample());
+			session->locations()->remove(loc);
+			fprintf(stderr, "engine: mark remove %s %.2f\n", name.c_str(), beat);
+			removed++;
+		}
+		if (removed == 0)
+			fprintf(stderr, "engine: mark none\n");
+		return removed;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: mark remove failed %s\n", error.what());
+		return 0;
+	} catch (...) {
+		fprintf(stderr, "engine: mark remove failed\n");
+		return 0;
+	}
+}
+
+bool
+engine_goto_mark(int number, float* beat_out)
+{
+	if (beat_out != NULL)
+		*beat_out = 0;
+	if (number < 1 || !engine_ok())
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL)
+		return false;
+	try {
+		Temporal::TempoMap::fetch();
+		std::vector<ARDOUR::Location*> marks;
+		sorted_marks(session, &marks);
+		if (number > (int)marks.size()) {
+			fprintf(stderr, "engine: mark goto refused\n");
+			return false;
+		}
+		ARDOUR::Location* loc = marks[(size_t)(number - 1)];
+		float beat = (float)samples_to_beats((double)loc->start_sample());
+		session->request_locate(loc->start_sample());
+		if (beat_out != NULL)
+			*beat_out = beat;
+		fprintf(stderr, "engine: mark goto %d %.2f\n", number, beat);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: mark goto failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: mark goto failed\n");
+		return false;
+	}
+}
+
 bool
 engine_play_range(double start_beat, double end_beat)
 {
