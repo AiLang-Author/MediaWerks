@@ -5516,6 +5516,55 @@ engine_goto_mark(int number, float* beat_out)
 }
 
 bool
+engine_jump_mark(int direction, float* beat_out)
+{
+	if (beat_out != NULL)
+		*beat_out = 0;
+	if (direction == 0 || !engine_ok())
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL || session->locations() == NULL)
+		return false;
+	try {
+		Temporal::TempoMap::fetch();
+		ARDOUR::samplepos_t here = session->transport_sample();
+		ARDOUR::Location::Flags none = ARDOUR::Location::Flags(0);
+		Temporal::timepos_t pos = direction > 0
+			? session->locations()->first_mark_after_flagged(
+				Temporal::timepos_t(here + (ARDOUR::samplepos_t)1),
+				true, none, none, none)
+			: session->locations()->first_mark_before_flagged(
+				Temporal::timepos_t(here), true, none, none, none);
+		Temporal::timepos_t limit = Temporal::timepos_t::max(pos.time_domain());
+		// While rolling, a mark just behind the playhead is skipped so the
+		// jump reaches the one before it.
+		if (direction < 0 && pos != limit && session->transport_rolling()) {
+			ARDOUR::samplecnt_t rate = session->sample_rate();
+			if (rate > 1 && (here - pos.samples()) < rate / 2)
+				pos = session->locations()->first_mark_before(pos, true);
+		}
+		if (pos == Temporal::timepos_t::max(pos.time_domain())) {
+			fprintf(stderr, "engine: mark jump none\n");
+			return false;
+		}
+		float beat = (float)samples_to_beats((double)pos.samples());
+		session->request_locate(pos.samples());
+		if (beat_out != NULL)
+			*beat_out = beat;
+		fprintf(stderr, "engine: mark jump %s %.2f\n",
+			direction > 0 ? "next" : "prev", beat);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: mark jump failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: mark jump failed\n");
+		return false;
+	}
+}
+
+bool
 engine_play_range(double start_beat, double end_beat)
 {
 	if (!engine_ok())

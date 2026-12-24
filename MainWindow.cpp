@@ -793,6 +793,15 @@ MainWindow::HandleMenuAction(const char* action)
 		SetPlayhead(beat, false);
 		return;
 	}
+	if (strcmp(action, "jump-forward-to-mark") == 0
+		|| strcmp(action, "jump-backward-to-mark") == 0) {
+		float beat = 0;
+		int direction = strcmp(action, "jump-forward-to-mark") == 0 ? 1 : -1;
+		if (!engine_jump_mark(direction, &beat))
+			return;
+		SetPlayhead(beat, false);
+		return;
+	}
 	if (strcmp(action, "playhead-forward-to-grid") == 0
 		|| strcmp(action, "playhead-backward-to-grid") == 0) {
 		float grid = fSong.snapBeats > 0 ? (float)fSong.snapBeats : 1.f;
