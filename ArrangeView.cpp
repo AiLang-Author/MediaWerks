@@ -230,7 +230,8 @@ ArrangeView::DrawClip(const Clip& clip, int index)
 	float x0 = BeatToX(clip.startBeat);
 	float x1 = BeatToX(clip.startBeat + clip.lengthBeats);
 	float y0 = song.rulerHeight + clip.track * song.trackHeight + 3;
-	float y1 = y0 + song.trackHeight - 7;
+	float bottomPad = song.showAuto ? 18.f : 7.f;
+	float y1 = y0 + song.trackHeight - bottomPad;
 	if (x1 < 0 || x0 > Bounds().Width() || y1 < 0)
 		return;
 
@@ -415,6 +416,58 @@ ArrangeView::PaintArrange()
 	for (size_t i = 0; i < song.clips.size(); i++)
 		DrawClip(song.clips[i], (int)i);
 
+	if (song.showAuto) {
+		for (int t = 0; t < (int)song.tracks.size(); t++) {
+			float top = laneTop + (float)(t + 1) * song.trackHeight - 16.f;
+			float bottom = top + 14.f;
+			if (top > laneBottom)
+				break;
+			if (bottom > laneBottom)
+				bottom = laneBottom;
+			fDraw->SetHighColor(ui_rgb(70, 70, 78));
+			fDraw->StrokeLine(BPoint(0, top), BPoint(bounds.Width(), top));
+			std::vector<const AutoPoint*> points;
+			for (size_t i = 0; i < song.autos.size(); i++) {
+				const AutoPoint& point = song.autos[i];
+				if (point.track == t && point.kind == 0)
+					points.push_back(&point);
+			}
+			for (size_t i = 1; i < points.size(); i++) {
+				const AutoPoint* held = points[i];
+				size_t j = i;
+				while (j > 0 && points[j - 1]->beat > held->beat) {
+					points[j] = points[j - 1];
+					j--;
+				}
+				points[j] = held;
+			}
+			fDraw->SetHighColor(ui_rgb(245, 205, 90));
+			for (size_t i = 0; i < points.size(); i++) {
+				float x = BeatToX(points[i]->beat);
+				float span = bottom - top;
+				if (span < 1.f)
+					span = 1.f;
+				float value = points[i]->value;
+				if (value < 0.f)
+					value = 0.f;
+				if (value > 1.f)
+					value = 1.f;
+				float y = bottom - value * span;
+				fDraw->FillEllipse(BRect(x - 2.f, y - 2.f, x + 2.f, y + 2.f));
+				if (i > 0) {
+					float x0 = BeatToX(points[i - 1]->beat);
+					float v0 = points[i - 1]->value;
+					if (v0 < 0.f)
+						v0 = 0.f;
+					if (v0 > 1.f)
+						v0 = 1.f;
+					float y0 = bottom - v0 * span;
+					fDraw->StrokeLine(BPoint(x0, y0), BPoint(x, y));
+				}
+			}
+		}
+	}
+
 	if (showRange) {
 		fDraw->SetHighColor(ui_accent());
 		fDraw->StrokeLine(BPoint(rangeX0, laneTop), BPoint(rangeX0, laneBottom));
@@ -519,6 +572,23 @@ ArrangeView::MouseDown(BPoint where)
 		return;
 	}
 
+	if (song.showAuto && track >= 0 && where.y >= song.rulerHeight
+		&& where.y < Scrollbar().top) {
+		float row = song.rulerHeight + (float)track * song.trackHeight;
+		float lane = row + song.trackHeight - 16.f;
+		if (where.y >= lane && where.y < row + song.trackHeight) {
+			float span = 14.f;
+			float value = 1.f - (where.y - lane) / span;
+			if (value < 0.f)
+				value = 0.f;
+			if (value > 1.f)
+				value = 1.f;
+			song.selectedTrack = track;
+			fStudio->AddAutoPoint(track, song.Snap(beat), value);
+			return;
+		}
+	}
+
 	int tool = song.tool;
 	if (tool < kToolPointer || tool > kToolListen)
 		tool = kToolPointer;
@@ -555,20 +625,8 @@ ArrangeView::MouseDown(BPoint where)
 			return;
 		}
 		if (track >= 0) {
-			fStudio->PushUndo();
-			Clip made;
-			made.track = track;
-			made.startBeat = song.Snap(beat);
-			made.lengthBeats = song.beatsPerBar > 0
-				? (float)song.beatsPerBar : 1.f;
-			made.name = "Clip";
-			made.color = song.tracks[track].color;
-			made.audio = !song.tracks[track].midi;
-			made.muted = false;
-			song.clips.push_back(made);
 			song.selectedTrack = track;
-			song.selectedClip = (int)song.clips.size() - 1;
-			fStudio->CommitEdit();
+			fStudio->PaintClip(track, song.Snap(beat));
 			return;
 		}
 		song.playhead = song.Snap(beat);

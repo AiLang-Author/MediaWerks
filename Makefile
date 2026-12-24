@@ -34,7 +34,7 @@ ENGINE_CFLAGS = -DWAF_BUILD \
 	$(shell PKG_CONFIG_LIBDIR=$(PKG_CONFIG_LIBDIR) pkg-config --cflags glibmm-2.4 giomm-2.4 sigc++-2.0 libxml-2.0)
 ENGINE_LIBS = -L$(PREFIX)/lib/ardour9 -L$(PREFIX)/lib \
 	-Wl,-rpath,$(PREFIX)/lib/ardour9:$(PREFIX)/lib \
-	-lardour -ltemporal -lpbd -levoral -lmidipp \
+	-lardour -ltemporal -lpbd -levoral -lmidipp -lrubberband \
 	-lglibmm-2.4 -lgiomm-2.4 -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
 	-lsigc-2.0 -lxml2
 

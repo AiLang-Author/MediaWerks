@@ -200,6 +200,16 @@ struct MidiDevice {
 		defaultInput(false) {}
 };
 
+struct AutoPoint {
+	int			track;
+	int			kind;
+	float		beat;
+	float		value;
+
+	AutoPoint()
+		: track(0), kind(0), beat(0), value(0.75f) {}
+};
+
 struct MidiNote {
 	int			track;
 	int			pitch;
@@ -309,6 +319,8 @@ public:
 	bool		rangeOn;
 	float		rangeStart;
 	float		rangeEnd;
+	// Bottom of each arrange lane. Points are gain automation.
+	bool		showAuto;
 	bool		beatTime;
 	int			beatUnit;
 	int			lengthBars;
@@ -356,6 +368,7 @@ public:
 	std::vector<IoRow>		defaultOutputs;
 	std::vector<MidiDevice>	devices;
 	std::vector<MidiNote>	notes;
+	std::vector<AutoPoint>	autos;
 
 	void		ResetIo();
 	void		ScanMidiPorts();
@@ -423,6 +436,8 @@ public:
 	virtual void		CommitEdit() = 0;
 	virtual void		Cut() = 0;
 	virtual void		CombineClip(int index) = 0;
+	virtual void		AddAutoPoint(int track, float beat, float value) {}
+	virtual void		PaintClip(int track, float beat) {}
 };
 
 rgb_color	ui_rgb(uint8 r, uint8 g, uint8 b);

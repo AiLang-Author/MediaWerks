@@ -161,14 +161,15 @@ TrackListView::PaintTracks()
 		fDraw->StrokeLine(BPoint(0, row.bottom), BPoint(bounds.Width(), row.bottom));
 
 		bool instrument = HasInstrument(track);
+		bool midi = instrument || track.midi;
 		fDraw->PushState();
 		BRect nameClip(10, y, ButtonRect(i, kBtnMute).left - 4,
-			instrument ? y + 28 : row.bottom);
+			midi ? y + 28 : row.bottom);
 		fDraw->ClipToRect(nameClip);
-		ui_text(fDraw, BPoint(12, instrument ? y + 16 : y + 18),
+		ui_text(fDraw, BPoint(12, midi ? y + 16 : y + 18),
 			track.name.String(),
 			i == song.selectedTrack ? ui_text() : ui_dim(), 13);
-		if (!instrument && (track.channels == 1 || track.channels == 2)) {
+		if (!midi && (track.channels == 1 || track.channels == 2)) {
 			ui_text(fDraw, BPoint(12, y + 32),
 				track.channels == 1 ? "Mono" : "Stereo", ui_dim(), 10);
 		}
@@ -180,8 +181,9 @@ TrackListView::PaintTracks()
 			ui_text(fDraw, BPoint(slot.left + 2, slot.bottom - 3),
 				track.insert[0].String(), ui_accent(), 11);
 			fDraw->PopState();
-			ui_button(fDraw, MidiRect(i), "MIDI", false, ui_accent());
 		}
+		if (midi)
+			ui_button(fDraw, MidiRect(i), "MIDI", false, ui_accent());
 
 		bool on[4] = { track.mute, track.solo, track.rec, track.input };
 		rgb_color colors[4] = { ui_rgb(180, 150, 40), ui_rgb(196, 164, 48),
@@ -197,11 +199,12 @@ TrackListView::MouseDown(BPoint where)
 	MakeFocus(true);
 	Song& song = fStudio->GetSong();
 	for (int i = 0; i < (int)song.tracks.size(); i++) {
-		if (!HasInstrument(song.tracks[i]))
+		bool instrument = HasInstrument(song.tracks[i]);
+		if (!instrument && !song.tracks[i].midi)
 			continue;
 		BMessage open(MidiRect(i).Contains(where)
 			? kMsgOpenMidi : 0);
-		if (open.what == 0 && InstrumentRect(i).Contains(where)) {
+		if (open.what == 0 && instrument && InstrumentRect(i).Contains(where)) {
 			if (ui_secondary_click(this)) {
 				song.selectedTrack = i;
 				ui_popup_remove(this, where, i, 0);

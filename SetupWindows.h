@@ -14,5 +14,6 @@ BWindow*	show_options(BMessenger target, BRect over, const Song& song);
 BWindow*	show_song_setup(BMessenger target, BRect over, const Song& song);
 BWindow*	show_midi_editor(BMessenger target, BRect over, const Song& song,
 				int track);
+BWindow*	show_connection_matrix(BMessenger target, BRect over);
 
 #endif

@@ -101,9 +101,15 @@ bool engine_set_solo(const char* name, int on);
 // a capture device and does not change the ALSA input.
 bool engine_set_monitor(const char* name, int on);
 // Writes rec_enable_control. A bus or the master has none, and the
-// call returns false so the button can stay put. This does not open
-// ALSA capture and does not change the input device.
+// call returns false so the button can stay put. Arming a track with
+// no input connects system:capture when that port exists, otherwise
+// another route's output. The ALSA input device stays closed: the
+// default capture device does not finish configuring.
 bool engine_set_rec(const char* name, int on);
+// Session record plus roll. Stop ends the take and the next
+// engine_record_finished() reloads the new region.
+bool engine_begin_record();
+int engine_record_finished();
 // Send slot 0 or 1 to another route. An empty dest or "Off" removes
 // that slot. This does not create a bus. False when the route refuses.
 bool engine_set_send(const char* name, int slot, const char* dest);
@@ -237,5 +243,62 @@ bool engine_add_audio_route(const char* name, int channels, int count,
 	int bus, int position, const char* relative);
 // Removes that track or bus. Master is refused.
 bool engine_remove_route(const char* name);
+
+// One MIDI note on a track, in timeline beats.
+struct EngineNote {
+	int		track;
+	int		pitch;
+	float	start;
+	float	length;
+	int		velocity;
+};
+
+// One automation point. kind 0 is gain as a fader position, kind 1 is
+// pan (-1..1), kind 2 is the first plugin parameter (0..1).
+struct EngineAuto {
+	int		track;
+	int		kind;
+	float	beat;
+	float	value;
+};
+
+int engine_note_count();
+bool engine_note(int index, EngineNote* out);
+int engine_auto_count();
+bool engine_auto(int index, EngineAuto* out);
+
+// MIDI track. No instrument, and the input is not auto-connected.
+bool engine_add_midi_track(const char* name, int count, int position,
+	const char* relative);
+bool engine_add_midi_note(const char* track, int pitch, float start,
+	float length, int velocity);
+bool engine_delete_midi_note(const char* track, int pitch, float start);
+// op 0 transpose by amount semitones, 1 quantize to beats, 2 legato.
+bool engine_edit_midi(const char* track, int op, float amount);
+
+bool engine_auto_add(const char* track, int kind, float beat, float value);
+
+// mode 0 is one mix of every audio track. mode 1 is the same mix under
+// the given name. mode 2 is one file per audio track. The wav lands in
+// the session export folder. path_out receives the first file.
+bool engine_export(int mode, const char* name, char* path_out, int path_size);
+
+// Replaces the region with a new source. Pitch is semitones (0 reverses).
+bool engine_render_region(const char* id, float semitones, int reverse,
+	EnginePlacement* out);
+// Trims leading and trailing silence. scale_out is unused; the length
+// comes back through the arrangement reload.
+bool engine_strip_silence(const char* id);
+// Integrated loudness of the region file, in LUFS. False when it is silent.
+bool engine_loudness(const char* id, float* lufs, float* peak_hz);
+
+bool engine_click_toggle();
+bool engine_set_punch(double start_beat, double end_beat, int on);
+bool engine_play_range(double start_beat, double end_beat);
+// Prints the session name and sample rate through the Lua bindings.
+bool engine_lua_routes();
+// Writes a short tone and places it on the track. A MIDI track is refused.
+bool engine_paint(const char* track, double beat, double beats,
+	EnginePlacement* out);
 
 #endif

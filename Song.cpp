@@ -65,6 +65,7 @@ Song::Song()
 	rangeOn(false),
 	rangeStart(0),
 	rangeEnd(0),
+	showAuto(false),
 	beatTime(false),
 	beatUnit(4),
 	lengthBars(28),
