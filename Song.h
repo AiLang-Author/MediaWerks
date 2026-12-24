@@ -210,6 +210,15 @@ struct AutoPoint {
 		: track(0), kind(0), beat(0), value(0.75f) {}
 };
 
+// A location mark. beat is the timeline position. name is the session name.
+struct Mark {
+	BString		name;
+	float		beat;
+
+	Mark()
+		: beat(0) {}
+};
+
 struct MidiNote {
 	int			track;
 	int			pitch;
@@ -370,6 +379,7 @@ public:
 	std::vector<MidiDevice>	devices;
 	std::vector<MidiNote>	notes;
 	std::vector<AutoPoint>	autos;
+	std::vector<Mark>		marks;
 
 	void		ResetIo();
 	void		ScanMidiPorts();
