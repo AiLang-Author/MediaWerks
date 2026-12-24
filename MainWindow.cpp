@@ -4373,19 +4373,15 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		name = "Audio";
 	bool wantInstrument = instrument != NULL && instrument[0] != '\0'
 		&& strcmp(instrument, "None") != 0;
-	if (wantInstrument) {
+	if (wantInstrument && type != 1 && type != 3) {
 		fprintf(stderr, "engine: route refused, instrument\n");
 		return;
 	}
-	if (type == 3 || type == 4 || type == 5) {
+	if (type < 0 || type > 5) {
 		fprintf(stderr, "engine: route refused\n");
 		return;
 	}
-	if (type != 0 && type != 1 && type != 2) {
-		fprintf(stderr, "engine: route refused\n");
-		return;
-	}
-	if (type != 1) {
+	if (type == 0 || type == 2 || type == 5) {
 		if (channels < 1)
 			channels = 2;
 		else if (channels > 2)
@@ -4399,7 +4395,13 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		relative = fSong.tracks[(size_t)fSong.selectedTrack].name.String();
 	bool added = false;
 	if (type == 1)
-		added = engine_add_midi_track(name, count, position, relative);
+		added = engine_add_midi_track(name, count, position, relative, instrument);
+	else if (type == 3)
+		added = engine_add_midi_bus(name, count, position, relative, instrument);
+	else if (type == 4)
+		added = engine_add_vca(name, count, position, relative);
+	else if (type == 5)
+		added = engine_add_foldback(name, channels, count, position, relative);
 	else
 		added = engine_add_audio_route(name, channels, count, type == 2 ? 1 : 0,
 			position, relative);
@@ -4407,11 +4409,26 @@ MainWindow::InsertTracks(int position, int count, const char* name, int type,
 		return;
 	LoadArrangement();
 	int picked = track_named(fSong, name);
-	if (picked < 0 && name != NULL && name[0] != '\0') {
-		size_t length = strlen(name);
+	const char* stem = name;
+	char stemBuf[96];
+	if (picked < 0 && name != NULL) {
+		const char* pct = strchr(name, '%');
+		if (pct != NULL) {
+			size_t n = (size_t)(pct - name);
+			if (n >= sizeof(stemBuf))
+				n = sizeof(stemBuf) - 1;
+			memcpy(stemBuf, name, n);
+			stemBuf[n] = '\0';
+			while (n > 0 && stemBuf[n - 1] == ' ')
+				stemBuf[--n] = '\0';
+			stem = stemBuf;
+		}
+	}
+	if (picked < 0 && stem != NULL && stem[0] != '\0') {
+		size_t length = strlen(stem);
 		for (int i = 0; i < (int)fSong.tracks.size(); i++) {
 			const char* got = fSong.tracks[(size_t)i].name.String();
-			if (strncmp(got, name, length) == 0)
+			if (strncmp(got, stem, length) == 0)
 				picked = i;
 		}
 	}
