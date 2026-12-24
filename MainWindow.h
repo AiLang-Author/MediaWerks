@@ -59,7 +59,8 @@ public:
 	virtual	void				CommitEdit();
 	virtual	void				Cut();
 	virtual	void				CombineClip(int index);
-	virtual	void				AddAutoPoint(int track, float beat, float value);
+	virtual	void				AddAutoPoint(int track, float beat, float value,
+									int kind = 0);
 	virtual	void				PaintClip(int track, float beat);
 			void				CopySelection();
 			void				CutSelection();

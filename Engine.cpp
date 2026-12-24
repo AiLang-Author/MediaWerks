@@ -94,6 +94,14 @@ int vstfx_init(void*) { return 0; }
 void vstfx_exit() {}
 void vstfx_destroy_editor(VSTState*) {}
 
+struct PlugLane {
+	std::shared_ptr<ARDOUR::AutomationControl> control;
+	ARDOUR::ParameterDescriptor desc;
+};
+
+static bool plugin_lane(const std::shared_ptr<ARDOUR::Route>& route,
+	PlugLane* out, bool create);
+
 namespace {
 
 const char* kConfigHome = "/data/sandboxes/ardour/ui-home/.config";
@@ -455,6 +463,30 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 				else
 					point.value = (float)(((*it)->value * 2.0) - 1.0);
 				gAutos.push_back(point);
+			}
+		}
+		PlugLane plug;
+		if (plugin_lane(route, &plug, false) && plug.control->alist()) {
+			std::shared_ptr<ARDOUR::AutomationList> list = plug.control->alist();
+			bool play = plug.control->automation_state() == ARDOUR::Play;
+			if (play || (int)list->size() >= 2) {
+				for (ARDOUR::AutomationList::const_iterator it = list->begin();
+					it != list->end(); ++it) {
+					if (*it == NULL)
+						continue;
+					EngineAuto point;
+					memset(&point, 0, sizeof(point));
+					point.track = trackIndex;
+					point.kind = 2;
+					point.beat = (float)samples_to_beats(
+						(double)(*it)->when.samples());
+					point.value = plug.desc.to_interface((float)(*it)->value);
+					if (point.value < 0.f)
+						point.value = 0.f;
+					if (point.value > 1.f)
+						point.value = 1.f;
+					gAutos.push_back(point);
+				}
 			}
 		}
 	}
@@ -3816,6 +3848,38 @@ ready_session()
 	return gSession;
 }
 
+// First input control on the first plugin insert. create adds the
+// automation control when a point is about to be written.
+static bool
+plugin_lane(const std::shared_ptr<ARDOUR::Route>& route, PlugLane* out, bool create)
+{
+	if (!route || out == NULL)
+		return false;
+	bool found = false;
+	route->foreach_processor([&](std::weak_ptr<ARDOUR::Processor> weak) {
+		if (found)
+			return;
+		std::shared_ptr<ARDOUR::PluginInsert> insert
+			= std::dynamic_pointer_cast<ARDOUR::PluginInsert>(weak.lock());
+		if (!insert)
+			return;
+		uint32_t id = 0;
+		ARDOUR::ParameterDescriptor desc;
+		if (!input_control(insert->plugin(), 0, &id, &desc))
+			return;
+		Evoral::Parameter param(ARDOUR::PluginAutomation, 0, id);
+		std::shared_ptr<ARDOUR::AutomationControl> control = create
+			? insert->automation_control(param, true)
+			: insert->automation_control(param);
+		if (!control || !control->alist())
+			return;
+		out->control = control;
+		out->desc = desc;
+		found = true;
+	});
+	return found;
+}
+
 static int
 auto_points(const Song& song, int track, int kind)
 {
@@ -3884,6 +3948,49 @@ sync_automation(const Song& song)
 			fprintf(stderr, "engine: auto %s %s %d\n",
 				route->name().c_str(), kind == 0 ? "gain" : "pan", count);
 		}
+		int plugCount = auto_points(song, t, 2);
+		PlugLane plug;
+		if (!plugin_lane(route, &plug, plugCount >= 2)) {
+			if (plugCount >= 2)
+				fprintf(stderr, "engine: auto %s plugin none\n",
+					route->name().c_str());
+			continue;
+		}
+		std::shared_ptr<ARDOUR::AutomationList> list = plug.control->alist();
+		if (plugCount < 2) {
+			if (plug.control->automation_state() != ARDOUR::Play)
+				continue;
+			list->clear();
+			float norm = song.tracks[(size_t)t].knob[0][0];
+			if (norm < 0.f)
+				norm = 0.f;
+			if (norm > 1.f)
+				norm = 1.f;
+			double manual = plug.desc.from_interface(norm);
+			list->add(Temporal::timepos_t((ARDOUR::samplepos_t)0), manual,
+				false, false);
+			plug.control->set_value(manual, PBD::Controllable::NoGroup);
+			plug.control->set_automation_state(ARDOUR::Off);
+			fprintf(stderr, "engine: auto %s plugin off\n", route->name().c_str());
+			continue;
+		}
+		list->clear();
+		for (size_t i = 0; i < song.autos.size(); i++) {
+			const AutoPoint& point = song.autos[i];
+			if (point.track != t || point.kind != 2)
+				continue;
+			float norm = point.value;
+			if (norm < 0.f)
+				norm = 0.f;
+			if (norm > 1.f)
+				norm = 1.f;
+			double stored = plug.desc.from_interface(norm);
+			ARDOUR::samplepos_t when = beat_samples(map, point.beat);
+			list->add(Temporal::timepos_t(when), stored, false, false);
+		}
+		plug.control->set_automation_state(ARDOUR::Play);
+		fprintf(stderr, "engine: auto %s plugin %d\n",
+			route->name().c_str(), plugCount);
 	}
 }
 
@@ -4285,7 +4392,7 @@ engine_edit_midi(const char* track, int op, float amount)
 bool
 engine_auto_add(const char* track, int kind, float beat, float value)
 {
-	if (!engine_ok() || track == NULL || kind < 0 || kind > 1)
+	if (!engine_ok() || track == NULL || kind < 0 || kind > 2)
 		return false;
 	ensure_pool();
 	ARDOUR::Session* session = ready_session();
@@ -4294,6 +4401,29 @@ engine_auto_add(const char* track, int kind, float beat, float value)
 	std::shared_ptr<ARDOUR::Route> route = route_named(session, track);
 	if (!route)
 		return false;
+	if (kind == 2) {
+		PlugLane plug;
+		if (!plugin_lane(route, &plug, true)) {
+			fprintf(stderr, "engine: auto refused, plugin\n");
+			return false;
+		}
+		float norm = value;
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+		if (!map)
+			return false;
+		double stored = plug.desc.from_interface(norm);
+		plug.control->alist()->add(Temporal::timepos_t(beat_samples(map, beat)),
+			stored, false, false);
+		if ((int)plug.control->alist()->size() >= 2)
+			plug.control->set_automation_state(ARDOUR::Play);
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: auto add %s %d %.2f\n", track, kind, value);
+		return true;
+	}
 	std::shared_ptr<ARDOUR::AutomationControl> control = kind == 0
 		? route->gain_control() : route->pan_azimuth_control();
 	if (!control || !control->alist())

@@ -319,7 +319,8 @@ public:
 	bool		rangeOn;
 	float		rangeStart;
 	float		rangeEnd;
-	// Bottom of each arrange lane. Points are gain automation.
+	// Bottom of each arrange lane. Kind 0 is gain, 1 is pan, 2 is the
+	// first plugin parameter.
 	bool		showAuto;
 	bool		beatTime;
 	int			beatUnit;
@@ -436,7 +437,8 @@ public:
 	virtual void		CommitEdit() = 0;
 	virtual void		Cut() = 0;
 	virtual void		CombineClip(int index) = 0;
-	virtual void		AddAutoPoint(int track, float beat, float value) {}
+	virtual void		AddAutoPoint(int track, float beat, float value,
+							int kind = 0) {}
 	virtual void		PaintClip(int track, float beat) {}
 };
 
