@@ -320,6 +320,8 @@ bool engine_add_mark();
 int engine_remove_mark();
 // number is 1-based, in timeline order. Locates the transport there.
 bool engine_goto_mark(int number, float* beat_out);
+// direction > 0 is the next mark, < 0 the previous. Locates there.
+bool engine_jump_mark(int direction, float* beat_out);
 bool engine_play_range(double start_beat, double end_beat);
 // Prints the session name and sample rate through the Lua bindings.
 bool engine_lua_routes();
