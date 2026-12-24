@@ -42,7 +42,7 @@ struct EngineTrack {
 	char	name[96];
 	int		channels;
 	int		midi;
-	// 1 for an audio bus. It has a strip and no playlist.
+	// 1 for a strip with no playlist: audio bus, MIDI bus, foldback, or VCA.
 	int		bus;
 	// The first four plugin inserts already on the route. Empty slots
 	// stay empty. knob is normalized 0..1. insert_on is the processor.
@@ -241,7 +241,7 @@ bool engine_combine_regions(const char* id_a, const char* id_b,
 // MIDI and an instrument are not created here.
 bool engine_add_audio_route(const char* name, int channels, int count,
 	int bus, int position, const char* relative);
-// Removes that track or bus. Master is refused.
+// Removes that track, bus, or VCA. Master is refused.
 bool engine_remove_route(const char* name);
 
 // One MIDI note on a track, in timeline beats.
@@ -267,9 +267,20 @@ bool engine_note(int index, EngineNote* out);
 int engine_auto_count();
 bool engine_auto(int index, EngineAuto* out);
 
-// MIDI track. No instrument, and the input is not auto-connected.
+// MIDI track. instrument is a scanned plugin name, or NULL / "None".
+// An unknown name is refused and the track is not created.
+// The input is not auto-connected.
 bool engine_add_midi_track(const char* name, int count, int position,
+	const char* relative, const char* instrument = 0);
+// MIDI bus. The instrument rule matches a MIDI track. Input stays disconnected.
+bool engine_add_midi_bus(const char* name, int count, int position,
+	const char* relative, const char* instrument = 0);
+// VCA strip. It is not a route. A name containing %n is numbered.
+bool engine_add_vca(const char* name, int count, int position,
 	const char* relative);
+// Foldback bus. Channels are 1 or 2. Neither side is auto-connected.
+bool engine_add_foldback(const char* name, int channels, int count,
+	int position, const char* relative);
 bool engine_add_midi_note(const char* track, int pitch, float start,
 	float length, int velocity);
 bool engine_delete_midi_note(const char* track, int pitch, float start);
