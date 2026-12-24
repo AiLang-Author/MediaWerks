@@ -1175,19 +1175,40 @@ MixerView::MouseDown(BPoint where)
 					fStudio->InvalidateSong();
 				return;
 			}
-			// No aux bus exists yet, so a send cannot write a port.
 			for (int slot = 0; slot < 2; slot++) {
 				if (!RouteRow(i, slot + 1).Contains(where))
 					continue;
 				BPopUpMenu menu("send", false, false);
 				BMenuItem* off = new BMenuItem("Off", NULL);
-				off->SetMarked(true);
+				off->SetMarked(track.send[slot].Length() == 0);
 				menu.AddItem(off);
-				menu.Go(ConvertToScreen(where));
-				if (track.send[slot].Length() > 0) {
-					track.send[slot].SetTo("");
-					fStudio->InvalidateSong();
+				for (int other = 0; other < (int)song.tracks.size(); other++) {
+					if (other == i)
+						continue;
+					BMenuItem* item = new BMenuItem(
+						song.tracks[other].name.String(), NULL);
+					item->SetMarked(track.send[slot]
+						== song.tracks[other].name);
+					menu.AddItem(item);
 				}
+				if (song.hasMaster && track.name != song.master.name) {
+					BMenuItem* item = new BMenuItem(
+						song.master.name.String(), NULL);
+					item->SetMarked(track.send[slot] == song.master.name);
+					menu.AddItem(item);
+				}
+				BMenuItem* chosen = menu.Go(ConvertToScreen(where));
+				if (chosen == NULL)
+					return;
+				BString was = track.send[slot];
+				if (strcmp(chosen->Label(), "Off") == 0)
+					track.send[slot].SetTo("");
+				else
+					track.send[slot] = chosen->Label();
+				if (!engine_set_send(track.name.String(), slot,
+					track.send[slot].String()))
+					track.send[slot] = was;
+				fStudio->InvalidateSong();
 				return;
 			}
 		}

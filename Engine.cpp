@@ -37,6 +37,7 @@
 #include "ardour/filename_extensions.h"
 #include "ardour/gain_control.h"
 #include "ardour/import_status.h"
+#include "ardour/internal_send.h"
 #include "ardour/io.h"
 #include "ardour/location.h"
 #include "ardour/audio_buffer.h"
@@ -175,6 +176,8 @@ int gRate = 48000;
 void reset_bound_inserts();
 void take_route_inserts(const std::shared_ptr<ARDOUR::Route>& route,
 	EngineTrack* info);
+void take_route_sends(const std::shared_ptr<ARDOUR::Route>& route,
+	EngineTrack* info);
 
 void
 copy_text(char* dest, size_t size, const std::string& text)
@@ -269,6 +272,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 			channels = 0;
 		info.channels = channels;
 		take_route_inserts(route, &info);
+		take_route_sends(route, &info);
 		int trackIndex = (int)gTracks.size();
 		gTracks.push_back(info);
 
@@ -1260,6 +1264,43 @@ take_route_inserts(const std::shared_ptr<ARDOUR::Route>& route, EngineTrack* inf
 		gInserts.push_back(bound);
 		n++;
 	});
+}
+
+void
+fill_aux_sends(const std::shared_ptr<ARDOUR::Route>& route,
+	std::shared_ptr<ARDOUR::InternalSend>* out, int max)
+{
+	for (int i = 0; i < max; i++)
+		out[i].reset();
+	if (!route || max < 1)
+		return;
+	int n = 0;
+	route->foreach_processor([&](std::weak_ptr<ARDOUR::Processor> weak) {
+		if (n >= max)
+			return;
+		std::shared_ptr<ARDOUR::InternalSend> send
+			= std::dynamic_pointer_cast<ARDOUR::InternalSend>(weak.lock());
+		if (!send || send->role() != ARDOUR::Delivery::Aux)
+			return;
+		out[n++] = send;
+	});
+}
+
+void
+take_route_sends(const std::shared_ptr<ARDOUR::Route>& route, EngineTrack* info)
+{
+	if (!route || info == NULL)
+		return;
+	std::shared_ptr<ARDOUR::InternalSend> sends[2];
+	fill_aux_sends(route, sends, 2);
+	for (int slot = 0; slot < 2; slot++) {
+		if (!sends[slot] || !sends[slot]->target_route())
+			continue;
+		copy_text(info->send[slot], sizeof(info->send[slot]),
+			sends[slot]->target_route()->name());
+		fprintf(stderr, "engine: send %s %d %s\n",
+			route->name().c_str(), slot + 1, info->send[slot]);
+	}
 }
 
 std::shared_ptr<ARDOUR::Route>
@@ -2536,6 +2577,87 @@ engine_set_rec(const char* name, int on)
 	fprintf(stderr, "engine: rec %s %d input %s capture %zu%s\n",
 		route->name().c_str(), want ? 1 : 0, device.c_str(), capture,
 		held ? " held" : "");
+	return true;
+}
+
+bool
+engine_set_send(const char* name, int slot, const char* dest)
+{
+	if (slot < 0 || slot > 1)
+		return false;
+	ensure_pool();
+	ARDOUR::Session* session = borrow_session();
+	if (session == NULL)
+		return true;
+	std::shared_ptr<ARDOUR::Route> route = route_for_control(session, name);
+	if (!route) {
+		fprintf(stderr, "engine: send refused %s\n",
+			name != NULL ? name : "");
+		return false;
+	}
+	bool off = dest == NULL || dest[0] == '\0' || strcmp(dest, "Off") == 0;
+	std::shared_ptr<ARDOUR::Route> target;
+	if (!off) {
+		target = route_for_control(session, dest);
+		if (!target || target == route || target->is_monitor()
+			|| target->is_auditioner() || route->is_monitor()
+			|| route->is_auditioner()) {
+			fprintf(stderr, "engine: send refused %s -> %s\n",
+				route->name().c_str(), dest);
+			return false;
+		}
+	}
+	std::shared_ptr<ARDOUR::InternalSend> sends[2];
+	fill_aux_sends(route, sends, 2);
+	if (!off && sends[slot] && sends[slot]->target_route() == target) {
+		fprintf(stderr, "engine: send %s %d %s\n",
+			route->name().c_str(), slot + 1, target->name().c_str());
+		return true;
+	}
+	for (int other = 0; other < 2 && !off; other++) {
+		if (other == slot || !sends[other])
+			continue;
+		if (sends[other]->target_route() != target)
+			continue;
+		fprintf(stderr, "engine: send refused %s duplicate %s\n",
+			route->name().c_str(), target->name().c_str());
+		return false;
+	}
+	std::shared_ptr<ARDOUR::Processor> before;
+	if (!off) {
+		if (slot == 0 && sends[1])
+			before = sends[1];
+		else
+			before = route->before_processor_for_placement(ARDOUR::PreFader);
+	}
+	if (sends[slot]) {
+		int removed = route->remove_processor(sends[slot], NULL, true);
+		if (removed != 0) {
+			fprintf(stderr, "engine: send %s %d remove failed %d\n",
+				route->name().c_str(), slot + 1, removed);
+			return false;
+		}
+	}
+	if (off) {
+		fprintf(stderr, "engine: send %s %d off\n",
+			route->name().c_str(), slot + 1);
+		return true;
+	}
+	Temporal::TempoMap::fetch();
+	session->add_internal_send(target, before, route);
+	fill_aux_sends(route, sends, 2);
+	bool landed = false;
+	for (int i = 0; i < 2; i++) {
+		if (sends[i] && sends[i]->target_route() == target)
+			landed = true;
+	}
+	if (!landed) {
+		fprintf(stderr, "engine: send refused %s -> %s\n",
+			route->name().c_str(), target->name().c_str());
+		return false;
+	}
+	fprintf(stderr, "engine: send %s %d %s\n",
+		route->name().c_str(), slot + 1, target->name().c_str());
 	return true;
 }
 

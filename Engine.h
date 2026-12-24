@@ -49,6 +49,8 @@ struct EngineTrack {
 	char	insert[4][64];
 	float	knob[4][3];
 	int		insert_on[4];
+	// First two aux sends, by target route name. Empty means Off.
+	char	send[2][96];
 };
 
 struct EngineRegion {
@@ -102,6 +104,9 @@ bool engine_set_monitor(const char* name, int on);
 // call returns false so the button can stay put. This does not open
 // ALSA capture and does not change the input device.
 bool engine_set_rec(const char* name, int on);
+// Send slot 0 or 1 to another route. An empty dest or "Off" removes
+// that slot. This does not create a bus. False when the route refuses.
+bool engine_set_send(const char* name, int slot, const char* dest);
 // A fatal engine error used to park the calling thread. The handler
 // runs instead, then the process exits so the window does not stay up.
 typedef void (*EngineCrashFn)(const char* text);
