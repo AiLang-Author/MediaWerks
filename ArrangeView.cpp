@@ -507,6 +507,19 @@ ArrangeView::PaintArrange()
 		fDraw->SetPenSize(1);
 	}
 
+	for (size_t i = 0; i < song.marks.size(); i++) {
+		float x = BeatToX(song.marks[i].beat);
+		if (x < -40 || x > bounds.Width() + 8)
+			continue;
+		fDraw->SetHighColor(ui_rgb(232, 176, 64));
+		fDraw->FillTriangle(BPoint(x - 4, 18), BPoint(x + 4, 18),
+			BPoint(x, 26));
+		if (song.marks[i].name.Length() > 0) {
+			ui_text(fDraw, BPoint(x + 6, 28), song.marks[i].name.String(),
+				ui_rgb(236, 196, 72), 10);
+		}
+	}
+
 	float head = BeatToX(song.playhead);
 	if (head >= 0 && head <= bounds.Width()) {
 		fDraw->SetHighColor(ui_playhead());
