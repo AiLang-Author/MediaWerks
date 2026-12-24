@@ -2380,7 +2380,9 @@ plugin_apply_chain(int trackIndex, Song& song)
 		if (name == NULL || name[0] == '\0')
 			continue;
 		const Effect* effect = song.FindEffect(name);
-		if (effect == NULL || effect->instrument || effect->format == kFormatClap)
+		if (effect == NULL || effect->format == kFormatClap)
+			continue;
+		if (effect->instrument && !track.midi)
 			continue;
 		EnginePlug& plug = plugs[count];
 		copy_cap(plug.name, (int)sizeof(plug.name), name);
@@ -2416,7 +2418,9 @@ plugin_apply_bypass(int trackIndex, const Song& song)
 		if (name == NULL || name[0] == '\0')
 			continue;
 		const Effect* effect = song.FindEffect(name);
-		if (effect == NULL || effect->instrument || effect->format == kFormatClap)
+		if (effect == NULL || effect->format == kFormatClap)
+			continue;
+		if (effect->instrument && !track.midi)
 			continue;
 		int on = track.chainOn && track.insertOn[slot];
 		engine_set_insert_enabled(track.name.String(), heard, on);
