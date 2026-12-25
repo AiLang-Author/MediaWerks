@@ -65,6 +65,7 @@ public:
 	virtual	void				CombineClip(int index);
 	virtual	void				AddAutoPoint(int track, float beat, float value,
 									int kind = 0);
+	virtual	void				BakeAutoShape(int shape, float start);
 	virtual	void				PaintClip(int track, float beat);
 			void				CopySelection();
 			void				CutSelection();
@@ -77,7 +78,8 @@ private:
 			class				MixerWindow;
 
 			void				BuildMenus();
-			void				HandleMenuAction(const char* action);
+			void				HandleMenuAction(const char* action,
+									BMessage* message = NULL);
 			void				ToggleRecordArm();
 			void				SetEditRange(float start, float end);
 			void				ApplyPunch(double start, double end, int on);

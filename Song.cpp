@@ -67,6 +67,11 @@ Song::Song()
 	rangeStart(0),
 	rangeEnd(0),
 	showAuto(false),
+	autoShape(0),
+	clockMode(0),
+	showMarkers(true),
+	followPlayhead(true),
+	pointerBeat(-1.f),
 	beatTime(false),
 	beatUnit(4),
 	lengthBars(28),
@@ -1059,11 +1064,37 @@ Song::ClipAt(int track, float beat) const
 const char*
 Song::Clock() const
 {
-	float seconds = playhead * 60.f / bpm;
+	float tempo = bpm > 1.f ? bpm : 120.f;
+	if (clockMode == 1)
+		return Bars();
+	if (clockMode == 2) {
+		int rate = sampleRate > 0 ? sampleRate : 48000;
+		long long samples = (long long)(playhead * 60.0 / tempo * (double)rate);
+		if (samples < 0)
+			samples = 0;
+		snprintf(fClock, sizeof(fClock), "%lld", samples);
+		return fClock;
+	}
+	if (clockMode == 3) {
+		double seconds = playhead * 60.0 / tempo;
+		if (seconds < 0)
+			seconds = 0;
+		int frame = (int)(seconds * 30.0 + 0.0001);
+		int ff = frame % 30;
+		int whole = frame / 30;
+		snprintf(fClock, sizeof(fClock), "%02d:%02d:%02d:%02d",
+			whole / 3600, (whole / 60) % 60, whole % 60, ff);
+		return fClock;
+	}
+	float seconds = playhead * 60.f / tempo;
 	int whole = (int)seconds;
+	if (whole < 0)
+		whole = 0;
 	int frames = (int)((seconds - whole) * 100);
 	if (frames > 99)
 		frames = 99;
+	if (frames < 0)
+		frames = 0;
 	snprintf(fClock, sizeof(fClock), "%02d:%02d:%02d",
 		whole / 60, whole % 60, frames);
 	return fClock;
