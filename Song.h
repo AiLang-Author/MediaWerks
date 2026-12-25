@@ -425,8 +425,14 @@ public:
 	virtual void		InvalidateMixer() = 0;
 	virtual bool		IsPlaying() const = 0;
 	virtual void		TogglePlay() = 0;
+	// Play starts the transport. Pause stops and leaves the playhead.
+	virtual void		Play() = 0;
+	virtual void		Pause() = 0;
 	virtual void		Stop() = 0;
 	virtual void		Rewind() = 0;
+	// direction < 0 seeks back one snap. direction > 0 seeks forward.
+	virtual void		Seek(int direction) = 0;
+	virtual void		GoToEnd() = 0;
 	virtual Drag&		GetDrag() = 0;
 	virtual void		EndDrag(BPoint screen) = 0;
 	virtual Hit			HitTest(BPoint screen) const = 0;
