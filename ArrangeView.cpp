@@ -230,6 +230,77 @@ ArrangeView::DrawWave(const Clip& clip, BRect body)
 }
 
 void
+ArrangeView::DrawMidiNotes(const Clip& clip, BRect body)
+{
+	if (body.Width() < 2.f || body.Height() < 2.f)
+		return;
+	const Song& song = fStudio->GetSong();
+	float clipEnd = clip.startBeat + clip.lengthBeats;
+	int low = 127;
+	int high = 0;
+	int count = 0;
+	for (size_t i = 0; i < song.notes.size(); i++) {
+		const MidiNote& note = song.notes[i];
+		if (note.track != clip.track)
+			continue;
+		float end = note.startBeat + note.lengthBeats;
+		if (end <= clip.startBeat + 0.001f || note.startBeat >= clipEnd - 0.001f)
+			continue;
+		if (note.pitch < low)
+			low = note.pitch;
+		if (note.pitch > high)
+			high = note.pitch;
+		count++;
+	}
+	if (count == 0)
+		return;
+	if (low < 0)
+		low = 0;
+	if (high > 127)
+		high = 127;
+	// Each note is a bar. A wide pitch range overlaps instead of turning
+	// the bars into hairlines. High pitches sit toward the top of the clip.
+	float rowH = 9.f;
+	if (rowH > body.Height() - 2.f)
+		rowH = body.Height() - 2.f;
+	if (rowH < 4.f)
+		rowH = 4.f;
+	float travel = body.Height() - rowH;
+	if (travel < 0.f)
+		travel = 0.f;
+	fDraw->PushState();
+	fDraw->ClipToRect(body);
+	for (size_t i = 0; i < song.notes.size(); i++) {
+		const MidiNote& note = song.notes[i];
+		if (note.track != clip.track)
+			continue;
+		float end = note.startBeat + note.lengthBeats;
+		if (end <= clip.startBeat + 0.001f || note.startBeat >= clipEnd - 0.001f)
+			continue;
+		float left = BeatToX(note.startBeat);
+		float right = BeatToX(end);
+		if (left < body.left)
+			left = body.left;
+		if (right > body.right)
+			right = body.right;
+		if (right < left + 4.f)
+			right = left + 4.f;
+		float y = body.top + travel * 0.5f;
+		if (high > low)
+			y = body.top + (high - note.pitch) / (float)(high - low) * travel;
+		int velocity = note.velocity;
+		if (velocity < 1)
+			velocity = 1;
+		if (velocity > 127)
+			velocity = 127;
+		float bright = 0.72f + 0.24f * ((float)velocity / 127.f);
+		fDraw->SetHighColor(ui_mix(clip.color, 255, bright));
+		fDraw->FillRect(BRect(left + 1.f, y, right - 1.f, y + rowH - 1.f));
+	}
+	fDraw->PopState();
+}
+
+void
 ArrangeView::DrawClip(const Clip& clip, int index)
 {
 	const Song& song = fStudio->GetSong();
@@ -263,28 +334,22 @@ ArrangeView::DrawClip(const Clip& clip, int index)
 	BRect body(rect.left + 1, title.bottom + 1, rect.right - 1, rect.bottom - 1);
 	if (clip.audio && clip.peakId >= 0)
 		DrawWave(clip, body);
+	else if (!clip.audio)
+		DrawMidiNotes(clip, body);
 	else {
 		fDraw->PushState();
 		fDraw->ClipToRect(body);
 		fDraw->SetHighColor(ui_mix(color, 245, 0.35f));
-		if (clip.audio && clip.sourceBeats > 0) {
+		if (clip.sourceBeats > 0) {
 			float mid = (body.top + body.bottom) / 2.f;
 			fDraw->StrokeLine(BPoint(body.left, mid), BPoint(body.right, mid));
-		} else if (clip.audio) {
+		} else {
 			float mid = (body.top + body.bottom) / 2;
 			float amp = (body.Height() - 2) / 2;
 			for (int x = (int)body.left; x < (int)body.right; x += 2) {
 				int n = (index * 1103515245 + x * 12345) & 0x7fffffff;
 				float h = (n % 100) / 100.f * amp;
 				fDraw->StrokeLine(BPoint(x, mid - h), BPoint(x, mid + h));
-			}
-		} else {
-			for (int i = 0; i < 6; i++) {
-				float y = body.top + 3 + (i % 4) * 4;
-				float x = body.left + 4 + i * 14;
-				if (x > body.right - 8)
-					break;
-				fDraw->StrokeLine(BPoint(x, y), BPoint(x + 10, y));
 			}
 		}
 		fDraw->PopState();
@@ -652,6 +717,26 @@ ArrangeView::MouseDown(BPoint where)
 	if (beat < 0)
 		beat = 0;
 	int clip = track >= 0 ? song.ClipAt(track, beat) : -1;
+	int32 clicks = 1;
+	if (Window() != NULL && Window()->CurrentMessage() != NULL)
+		Window()->CurrentMessage()->FindInt32("clicks", &clicks);
+	// Double-click a MIDI lane, or a MIDI clip, opens the piano roll.
+	// An audio clip stays in the arrange.
+	if (clicks >= 2 && track >= 0 && track < (int)song.tracks.size()
+		&& where.y >= song.rulerHeight && where.y < Scrollbar().top) {
+		bool audioClip = clip >= 0 && song.clips[(size_t)clip].audio;
+		bool midiClip = clip >= 0 && !song.clips[(size_t)clip].audio;
+		if (!audioClip && (song.tracks[(size_t)track].midi || midiClip)) {
+			drag.kind = kDragNone;
+			song.selectedTrack = track;
+			song.selectedClip = clip;
+			BMessage open(kMsgOpenMidi);
+			open.AddInt32("track", track);
+			Window()->PostMessage(&open);
+			fStudio->InvalidateArrange();
+			return;
+		}
+	}
 	bool onEdge = false;
 	if (clip >= 0) {
 		const Clip& picked = song.clips[clip];
@@ -905,5 +990,23 @@ ArrangeView::MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 void
 ArrangeView::MouseUp(BPoint where)
 {
-	fStudio->EndDrag(ConvertToScreen(where));
+	Drag& drag = fStudio->GetDrag();
+	int openTrack = -1;
+	BPoint screen = ConvertToScreen(where);
+	// A click that does not drag a MIDI clip opens the piano roll.
+	if (drag.kind == kDragClip && !drag.moved
+		&& !ui_past_threshold(screen, drag.origin)) {
+		const Song& song = fStudio->GetSong();
+		if (drag.index >= 0 && drag.index < (int)song.clips.size()) {
+			const Clip& clip = song.clips[(size_t)drag.index];
+			if (!clip.audio && clip.track >= 0)
+				openTrack = clip.track;
+		}
+	}
+	fStudio->EndDrag(screen);
+	if (openTrack >= 0 && Window() != NULL) {
+		BMessage open(kMsgOpenMidi);
+		open.AddInt32("track", openTrack);
+		Window()->PostMessage(&open);
+	}
 }

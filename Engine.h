@@ -338,9 +338,16 @@ bool engine_add_vca(const char* name, int count, int position,
 // Foldback bus. Channels are 1 or 2. Neither side is auto-connected.
 bool engine_add_foldback(const char* name, int channels, int count,
 	int position, const char* relative);
+// 1 when the named route is already a MIDI track. 2 when an empty audio
+// track was replaced by a MIDI track of the same name and order. 0 when
+// the route is missing, is a bus, or still holds audio.
+int engine_ensure_midi_track(const char* name);
 bool engine_add_midi_note(const char* track, int pitch, float start,
 	float length, int velocity);
 bool engine_delete_midi_note(const char* track, int pitch, float start);
+// Moves the note that starts at start. Pitch, start, and length can all change.
+bool engine_move_midi_note(const char* track, int pitch, float start,
+	int new_pitch, float new_start, float new_length);
 // op 0 transpose by amount semitones, 1 quantize to beats, 2 legato.
 bool engine_edit_midi(const char* track, int op, float amount);
 

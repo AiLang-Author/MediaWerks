@@ -32,6 +32,23 @@
 #include "TransportView.h"
 #include "Ui.h"
 
+// 0 refused, 1 already a MIDI track, 2 an empty audio track was replaced.
+// A route that still holds audio is left alone.
+static int
+prepare_midi_track(Track& track)
+{
+	int made = engine_ensure_midi_track(track.name.String());
+	if (made == 0)
+		return 0;
+	track.midi = true;
+	if (made == 2) {
+		track.send[0] = "";
+		track.send[1] = "";
+		track.channels = 0;
+	}
+	return made;
+}
+
 class MainWindow::MixerWindow : public BWindow {
 public:
 	MixerWindow(BRect frame, MixerView* mixer, BWindow* main)
@@ -340,6 +357,7 @@ MainWindow::MainWindow()
 	fSongDialog(NULL),
 	fOptionsDialog(NULL),
 	fMidiDialog(NULL),
+	fMidiTrack(-1),
 	fConnectionDialog(NULL),
 	fHasClipboard(false),
 	fPunchOn(false),
@@ -3215,10 +3233,22 @@ MainWindow::MessageReceived(BMessage* message)
 			if (track < 0 || track >= (int)fSong.tracks.size())
 				break;
 			fSong.selectedTrack = track;
+			// Rebuilding the window quits it. A second click, or pressing
+			// play, has to leave the same editor up.
+			if (fMidiDialog != NULL && fMidiTrack == (int)track) {
+				fMidiDialog->Activate(true);
+				NotifyMidiHead(fPlaying);
+				break;
+			}
 			if (fMidiDialog != NULL)
 				fMidiDialog->PostMessage(B_QUIT_REQUESTED);
+			float width = fSong.beatWidth;
+			if (width < 4.f)
+				width = 16.f;
+			float view = width > 0.f ? fScrollX / width : 0.f;
 			fMidiDialog = show_midi_editor(BMessenger(this), Frame(), fSong,
-				(int)track);
+				(int)track, width, view, fSong.playhead);
+			fMidiTrack = fMidiDialog != NULL ? (int)track : -1;
 			InvalidateSong();
 			break;
 		}
@@ -3448,6 +3478,13 @@ MainWindow::MessageReceived(BMessage* message)
 			Track& track = *held;
 			if (effect == NULL)
 				effect = "";
+			const Effect* chosen = fSong.FindEffect(effect);
+			if (chosen != NULL && chosen->instrument) {
+				if (index < 0 || index >= (int)fSong.tracks.size())
+					break;
+				if (prepare_midi_track(track) == 0)
+					break;
+			}
 			track.insert[slot] = effect;
 			track.insertOn[slot] = true;
 			for (int knob = 0; knob < 3; knob++)
@@ -3764,30 +3801,33 @@ MainWindow::MessageReceived(BMessage* message)
 			int32 velocity = 96;
 			float start = 0;
 			float length = 1;
+			bool ok = false;
 			message->FindInt32("track", &track);
 			message->FindInt32("pitch", &pitch);
 			message->FindInt32("velocity", &velocity);
 			message->FindFloat("start", &start);
 			message->FindFloat("length", &length);
-			if (track < 0 || track >= (int)fSong.tracks.size())
-				break;
-			if (pitch < 0 || pitch > 127)
-				break;
-			if (length <= 0.f)
-				length = 1.f;
-			if (start < 0.f)
-				start = 0.f;
-			PushUndo();
-			MidiNote note;
-			note.track = (int)track;
-			note.pitch = (int)pitch;
-			note.startBeat = start;
-			note.lengthBeats = length;
-			note.velocity = clamp_int((int)velocity, 1, 127);
-			fSong.notes.push_back(note);
-			engine_add_midi_note(fSong.tracks[(size_t)track].name.String(),
-				note.pitch, note.startBeat, note.lengthBeats, note.velocity);
-			NoteDirty();
+			if (track >= 0 && track < (int)fSong.tracks.size()
+				&& pitch >= 0 && pitch <= 127) {
+				if (length <= 0.f)
+					length = 1.f;
+				if (start < 0.f)
+					start = 0.f;
+				ok = engine_add_midi_note(
+					fSong.tracks[(size_t)track].name.String(),
+					(int)pitch, start, length,
+					clamp_int((int)velocity, 1, 127));
+				if (ok) {
+					float scroll = fScrollX;
+					ReloadKept();
+					SetScrollX(scroll);
+				}
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("ok", ok);
+				message->SendReply(&reply);
+			}
 			break;
 		}
 		case kMsgDeleteNote:
@@ -3795,23 +3835,56 @@ MainWindow::MessageReceived(BMessage* message)
 			int32 track = -1;
 			int32 pitch = -1;
 			float start = 0;
+			bool ok = false;
 			message->FindInt32("track", &track);
 			message->FindInt32("pitch", &pitch);
 			message->FindFloat("start", &start);
-			for (size_t i = 0; i < fSong.notes.size(); i++) {
-				const MidiNote& note = fSong.notes[i];
-				if (note.track == (int)track && note.pitch == (int)pitch
-					&& fabsf(note.startBeat - start) < 0.01f) {
-					PushUndo();
-					if (track >= 0 && track < (int)fSong.tracks.size()) {
-						engine_delete_midi_note(
-							fSong.tracks[(size_t)track].name.String(),
-							note.pitch, note.startBeat);
-					}
-					fSong.notes.erase(fSong.notes.begin() + i);
-					NoteDirty();
-					break;
+			if (track >= 0 && track < (int)fSong.tracks.size()) {
+				ok = engine_delete_midi_note(
+					fSong.tracks[(size_t)track].name.String(),
+					(int)pitch, start);
+				if (ok) {
+					float scroll = fScrollX;
+					ReloadKept();
+					SetScrollX(scroll);
 				}
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("ok", ok);
+				message->SendReply(&reply);
+			}
+			break;
+		}
+		case kMsgMoveNote:
+		{
+			int32 track = -1;
+			int32 pitch = -1;
+			int32 newPitch = -1;
+			float start = 0;
+			float newStart = 0;
+			float newLength = 1;
+			bool ok = false;
+			message->FindInt32("track", &track);
+			message->FindInt32("pitch", &pitch);
+			message->FindInt32("newPitch", &newPitch);
+			message->FindFloat("start", &start);
+			message->FindFloat("newStart", &newStart);
+			message->FindFloat("newLength", &newLength);
+			if (track >= 0 && track < (int)fSong.tracks.size()) {
+				ok = engine_move_midi_note(
+					fSong.tracks[(size_t)track].name.String(),
+					(int)pitch, start, (int)newPitch, newStart, newLength);
+				if (ok) {
+					float scroll = fScrollX;
+					ReloadKept();
+					SetScrollX(scroll);
+				}
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("ok", ok);
+				message->SendReply(&reply);
 			}
 			break;
 		}
@@ -3836,8 +3909,10 @@ MainWindow::MessageReceived(BMessage* message)
 				fSongDialog = NULL;
 			else if (ptr == fOptionsDialog)
 				fOptionsDialog = NULL;
-			else if (ptr == fMidiDialog)
+			else if (ptr == fMidiDialog) {
 				fMidiDialog = NULL;
+				fMidiTrack = -1;
+			}
 			else if (ptr == fConnectionDialog)
 				fConnectionDialog = NULL;
 			break;
@@ -3999,6 +4074,7 @@ MainWindow::InvalidateArrange()
 		fTracks->Invalidate();
 	if (fTransport != NULL && !fTransport->IsHidden())
 		fTransport->Invalidate();
+	NotifyMidiHead(false);
 }
 
 void
@@ -4006,6 +4082,7 @@ MainWindow::InvalidatePlayhead(float fromBeat, float toBeat)
 {
 	if (find_thread(NULL) != Thread())
 		return;
+	NotifyMidiHead(fPlaying);
 	if (IsHidden())
 		return;
 	if (fArrange != NULL && !fArrange->IsHidden()) {
@@ -4018,6 +4095,17 @@ MainWindow::InvalidatePlayhead(float fromBeat, float toBeat)
 	}
 	if (fTransport != NULL && !fTransport->IsHidden())
 		fTransport->InvalidateClock();
+}
+
+void
+MainWindow::NotifyMidiHead(bool follow)
+{
+	if (fMidiDialog == NULL)
+		return;
+	BMessage head(kMsgMidiHead);
+	head.AddFloat("beat", fSong.playhead);
+	head.AddBool("follow", follow && fPlaying);
+	fMidiDialog->PostMessage(&head);
 }
 
 void
@@ -4160,9 +4248,14 @@ MainWindow::EndDrag(BPoint screen)
 	if (drag.kind == kDragInstrument && drag.moved && hit.track >= 0
 		&& hit.track < (int)fSong.tracks.size()
 		&& (hit.area == kHitTrack || hit.area == kHitArrange)) {
-		PushUndo();
 		Track& track = fSong.tracks[hit.track];
-		track.midi = true;
+		const Effect* chosen = fSong.FindEffect(drag.name.String());
+		if (chosen == NULL || !chosen->instrument
+			|| prepare_midi_track(track) == 0) {
+			fprintf(stderr, "engine: insert %s on %s refused, instrument\n",
+				drag.name.String(), track.name.String());
+		} else {
+		PushUndo();
 		bool present = false;
 		for (int slot = 0; slot < 4; slot++) {
 			if (track.insert[slot] == drag.name)
@@ -4183,6 +4276,7 @@ MainWindow::EndDrag(BPoint screen)
 		fSong.selectedTrack = hit.track;
 		NoteDirty();
 		plugin_apply_chain(hit.track, fSong);
+		}
 	} else if (drag.kind == kDragFile && drag.moved && hit.area == kHitArrange
 		&& hit.track >= 0 && hit.track < (int)fSong.tracks.size()) {
 		const char* path = NULL;
@@ -4862,7 +4956,8 @@ MainWindow::LoadArrangement(bool keep)
 	int rate = engine_sample_rate();
 	if (rate > 0)
 		fSong.sampleRate = rate;
-	fScrollX = 0;
+	if (!keep)
+		fScrollX = 0;
 
 	const rgb_color colors[] = {
 		ui_rgb(36, 150, 170),
