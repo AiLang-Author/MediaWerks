@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <vector>
 
+#include "FaderScale.h"
 #include "Peaks.h"
 #include "Ui.h"
 #include "WaveDraw.h"
@@ -19,11 +20,15 @@
 ArrangeView::ArrangeView(Studio* studio)
 	:
 	BView(BRect(0, 0, 10, 10), "arrange", B_FOLLOW_NONE,
-		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE | B_NAVIGABLE),
 	fStudio(studio),
 	fDraw(this),
 	fBuffer(NULL),
-	fBufferView(NULL)
+	fBufferView(NULL),
+	fAuto(-1),
+	fReadout(false),
+	fReadBeat(0),
+	fReadValue(0.75f)
 {
 	// No server erase before Draw. The offscreen blit covers the update.
 	SetViewColor(B_TRANSPARENT_COLOR);
@@ -300,15 +305,199 @@ ArrangeView::DrawMidiNotes(const Clip& clip, BRect body)
 	fDraw->PopState();
 }
 
+float
+ArrangeView::LaneValue(float y, float top, float bottom) const
+{
+	float span = bottom - top;
+	if (span < 1.f)
+		span = 1.f;
+	return ui_clampf(1.f - (y - top) / span, 0.f, 1.f);
+}
+
+static float
+lane_y(const AutoLane& spec, float value, float top, float bottom)
+{
+	float span = bottom - top;
+	if (span < 1.f)
+		span = 1.f;
+	float y = bottom - lane_norm(spec, value) * span;
+	if (y < top)
+		y = top;
+	if (y > bottom)
+		y = bottom;
+	return y;
+}
+
+int
+ArrangeView::AutoPointAt(int track, const AutoLane& spec, BPoint where,
+	float top, float bottom) const
+{
+	const Song& song = fStudio->GetSong();
+	int found = -1;
+	float best = 8.f;
+	for (int i = 0; i < (int)song.autos.size(); i++) {
+		const AutoPoint& point = song.autos[(size_t)i];
+		if (!point.Matches(track, spec))
+			continue;
+		float x = BeatToX(point.beat);
+		float py = lane_y(spec, point.value, top, bottom);
+		float dx = where.x - x;
+		float dy = where.y - py;
+		float distance = sqrtf(dx * dx + dy * dy);
+		if (distance < best) {
+			best = distance;
+			found = i;
+		}
+	}
+	return found;
+}
+
+int
+ArrangeView::PlaceAutoPoint(Song& song, int track, const AutoLane& spec,
+	float beat, float value)
+{
+	AutoPoint point;
+	point.track = track;
+	point.kind = spec.kind;
+	point.slot = spec.kind == 2 ? spec.slot : 0;
+	point.param = spec.kind == 2 ? spec.param : 0;
+	point.beat = beat < 0.f ? 0.f : beat;
+	point.value = value;
+	song.autos.push_back(point);
+	return (int)song.autos.size() - 1;
+}
+
+int
+ArrangeView::TouchAuto(Song& song, int track, const AutoLane& spec,
+	float beat, float value)
+{
+	if (beat < 0.f)
+		beat = 0.f;
+	int found = -1;
+	float best = 0.08f;
+	for (int i = 0; i < (int)song.autos.size(); i++) {
+		const AutoPoint& point = song.autos[(size_t)i];
+		if (!point.Matches(track, spec))
+			continue;
+		float distance = fabsf(point.beat - beat);
+		if (distance < best) {
+			best = distance;
+			found = i;
+		}
+	}
+	if (found >= 0) {
+		song.autos[(size_t)found].value = value;
+		return found;
+	}
+	return PlaceAutoPoint(song, track, spec, beat, value);
+}
+
+void
+ArrangeView::DeleteAutoPoint(int index)
+{
+	Song& song = fStudio->GetSong();
+	if (index < 0 || index >= (int)song.autos.size())
+		return;
+	fStudio->PushUndo();
+	song.autos.erase(song.autos.begin() + index);
+	fAuto = -1;
+	fReadout = false;
+	fStudio->CommitEdit();
+}
+
+void
+ArrangeView::DrawLane(int track, int lane, BRect rect)
+{
+	const Song& song = fStudio->GetSong();
+	if (!rect.IsValid() || rect.bottom <= rect.top)
+		return;
+	AutoLane spec = song.LaneSpec(track, lane);
+	ui_fill(fDraw, rect, ui_rgb(14, 20, 28));
+	float span = rect.Height();
+	if (span < 1.f)
+		span = 1.f;
+	fDraw->SetHighColor(ui_rgb(32, 48, 64));
+	if (spec.kind == 0) {
+		const float marks[] = { 0.f, -6.f, -12.f, -24.f };
+		for (int i = 0; i < 4; i++) {
+			float y = rect.bottom - fader_pos_from_db(marks[i]) * span;
+			if (y < rect.top || y > rect.bottom)
+				continue;
+			fDraw->StrokeLine(BPoint(rect.left, y), BPoint(rect.right, y));
+		}
+	} else if (spec.kind == 1) {
+		float mid = (rect.top + rect.bottom) * 0.5f;
+		fDraw->StrokeLine(BPoint(rect.left, mid), BPoint(rect.right, mid));
+	} else {
+		for (int i = 1; i <= 3; i++) {
+			float y = rect.bottom - (0.25f * (float)i) * span;
+			fDraw->StrokeLine(BPoint(rect.left, y), BPoint(rect.right, y));
+		}
+	}
+
+	rgb_color line = ui_rgb(72, 164, 255);
+	fDraw->SetHighColor(ui_rgb(22, 42, 62));
+	float right = rect.right;
+	for (float x = rect.left; x <= right; x += 2.f) {
+		float value = song.ValueAt(track, spec, XToBeat(x));
+		float y = lane_y(spec, value, rect.top, rect.bottom);
+		fDraw->StrokeLine(BPoint(x, y), BPoint(x, rect.bottom));
+	}
+	fDraw->SetHighColor(line);
+	fDraw->SetPenSize(2);
+	bool started = false;
+	BPoint previous;
+	for (float x = rect.left; x <= right; x += 2.f) {
+		float value = song.ValueAt(track, spec, XToBeat(x));
+		float y = lane_y(spec, value, rect.top, rect.bottom);
+		BPoint at(x, y);
+		if (started)
+			fDraw->StrokeLine(previous, at);
+		previous = at;
+		started = true;
+	}
+	fDraw->SetPenSize(1);
+
+	for (int i = 0; i < (int)song.autos.size(); i++) {
+		const AutoPoint& point = song.autos[(size_t)i];
+		if (!point.Matches(track, spec))
+			continue;
+		float x = BeatToX(point.beat);
+		if (x < rect.left - 8.f || x > rect.right + 8.f)
+			continue;
+		float y = lane_y(spec, point.value, rect.top, rect.bottom);
+		bool on = i == fAuto;
+		fDraw->SetHighColor(on ? ui_rgb(255, 255, 255) : line);
+		fDraw->FillEllipse(BRect(x - 4.f, y - 4.f, x + 4.f, y + 4.f));
+		if (on) {
+			fDraw->SetHighColor(line);
+			fDraw->StrokeEllipse(BRect(x - 5.f, y - 5.f, x + 5.f, y + 5.f));
+		}
+	}
+
+	if (fReadout && fAuto >= 0 && fAuto < (int)song.autos.size()
+		&& song.autos[(size_t)fAuto].Matches(track, spec)) {
+		char label[48];
+		lane_format(spec, fReadValue, label, (int)sizeof(label));
+		float x = BeatToX(fReadBeat) + 8.f;
+		float y = lane_y(spec, fReadValue, rect.top, rect.bottom) - 2.f;
+		if (y < rect.top + 12.f)
+			y = rect.top + 12.f;
+		ui_text(fDraw, BPoint(x, y), label, ui_rgb(220, 236, 255), 11);
+	}
+	fDraw->SetHighColor(ui_line());
+	fDraw->StrokeLine(BPoint(rect.left, rect.bottom),
+		BPoint(rect.right, rect.bottom));
+}
+
 void
 ArrangeView::DrawClip(const Clip& clip, int index)
 {
 	const Song& song = fStudio->GetSong();
 	float x0 = BeatToX(clip.startBeat);
 	float x1 = BeatToX(clip.startBeat + clip.lengthBeats);
-	float y0 = song.rulerHeight + clip.track * song.trackHeight + 3;
-	float bottomPad = song.showAuto ? 18.f : 7.f;
-	float y1 = y0 + song.trackHeight - bottomPad;
+	float y0 = song.TrackTop(clip.track) + 3;
+	float y1 = y0 + song.trackHeight - 10;
 	if (x1 < 0 || x0 > Bounds().Width() || y1 < 0)
 		return;
 
@@ -397,20 +586,21 @@ ArrangeView::PaintArrange()
 	float laneTop = song.rulerHeight;
 	float laneBottom = Scrollbar().top - 1;
 	for (int i = 0; i < (int)song.tracks.size(); i++) {
-		float y = laneTop + i * song.trackHeight;
+		float y = song.TrackTop(i);
 		if (y > laneBottom)
 			break;
-		BRect lane(0, y, bounds.Width(), y + song.trackHeight - 1);
-		if (lane.bottom > laneBottom)
-			lane.bottom = laneBottom;
+		float clipBottom = y + song.trackHeight - 1;
+		if (clipBottom > laneBottom)
+			clipBottom = laneBottom;
+		BRect lane(0, y, bounds.Width(), clipBottom);
 		rgb_color fill = (i % 2) ? ui_lane_alt() : ui_lane();
 		if (i == song.selectedTrack)
 			fill = ui_mix(fill, 255, 0.06f);
 		ui_fill(fDraw, lane, fill);
 		int guides = song.tracks[i].channels;
-		if (guides == 1 || guides == 2) {
+		if ((guides == 1 || guides == 2) && clipBottom > y + 8) {
 			float top = y + 4;
-			float bottom = lane.bottom - 4;
+			float bottom = clipBottom - 4;
 			float band = (bottom - top) / (float)guides;
 			fDraw->SetHighColor(ui_rgb(48, 48, 56));
 			for (int g = 0; g < guides; g++) {
@@ -419,7 +609,19 @@ ArrangeView::PaintArrange()
 			}
 		}
 		fDraw->SetHighColor(ui_line());
-		fDraw->StrokeLine(BPoint(0, lane.bottom), BPoint(bounds.Width(), lane.bottom));
+		fDraw->StrokeLine(BPoint(0, clipBottom), BPoint(bounds.Width(), clipBottom));
+		int lanes = song.LaneCount(i);
+		for (int lane = 0; lane < lanes; lane++) {
+			float laneY = 0;
+			float laneEnd = 0;
+			if (!song.LaneBounds(i, lane, &laneY, &laneEnd))
+				continue;
+			if (laneY > laneBottom)
+				break;
+			if (laneEnd > laneBottom)
+				laneEnd = laneBottom;
+			DrawLane(i, lane, BRect(0, laneY, bounds.Width(), laneEnd));
+		}
 	}
 
 	ui_fill(fDraw, BRect(0, 0, bounds.Width(), laneTop - 1), ui_chrome());
@@ -487,69 +689,6 @@ ArrangeView::PaintArrange()
 	for (size_t i = 0; i < song.clips.size(); i++)
 		DrawClip(song.clips[i], (int)i);
 
-	if (song.showAuto) {
-		for (int t = 0; t < (int)song.tracks.size(); t++) {
-			float top = laneTop + (float)(t + 1) * song.trackHeight - 16.f;
-			float bottom = top + 14.f;
-			if (top > laneBottom)
-				break;
-			if (bottom > laneBottom)
-				bottom = laneBottom;
-			fDraw->SetHighColor(ui_rgb(70, 70, 78));
-			fDraw->StrokeLine(BPoint(0, top), BPoint(bounds.Width(), top));
-			float span = bottom - top;
-			if (span < 1.f)
-				span = 1.f;
-			for (int kind = 0; kind < 3; kind++) {
-				std::vector<const AutoPoint*> points;
-				for (size_t i = 0; i < song.autos.size(); i++) {
-					const AutoPoint& point = song.autos[i];
-					if (point.track == t && point.kind == kind)
-						points.push_back(&point);
-				}
-				for (size_t i = 1; i < points.size(); i++) {
-					const AutoPoint* held = points[i];
-					size_t j = i;
-					while (j > 0 && points[j - 1]->beat > held->beat) {
-						points[j] = points[j - 1];
-						j--;
-					}
-					points[j] = held;
-				}
-				if (kind == 1)
-					fDraw->SetHighColor(ui_rgb(120, 180, 255));
-				else if (kind == 2)
-					fDraw->SetHighColor(ui_rgb(110, 210, 140));
-				else
-					fDraw->SetHighColor(ui_rgb(245, 205, 90));
-				for (size_t i = 0; i < points.size(); i++) {
-					float x = BeatToX(points[i]->beat);
-					float value = points[i]->value;
-					if (kind == 1)
-						value = (value + 1.f) * 0.5f;
-					if (value < 0.f)
-						value = 0.f;
-					if (value > 1.f)
-						value = 1.f;
-					float y = bottom - value * span;
-					fDraw->FillEllipse(BRect(x - 2.f, y - 2.f, x + 2.f, y + 2.f));
-					if (i > 0) {
-						float x0 = BeatToX(points[i - 1]->beat);
-						float v0 = points[i - 1]->value;
-						if (kind == 1)
-							v0 = (v0 + 1.f) * 0.5f;
-						if (v0 < 0.f)
-							v0 = 0.f;
-						if (v0 > 1.f)
-							v0 = 1.f;
-						float y0 = bottom - v0 * span;
-						fDraw->StrokeLine(BPoint(x0, y0), BPoint(x, y));
-					}
-				}
-			}
-		}
-	}
-
 	if (showRange) {
 		fDraw->SetHighColor(ui_accent());
 		fDraw->StrokeLine(BPoint(rangeX0, laneTop), BPoint(rangeX0, laneBottom));
@@ -558,7 +697,7 @@ ArrangeView::PaintArrange()
 
 	if (drag.moved && drag.kind == kDragInstrument && drag.hover.track >= 0
 		&& (drag.hover.area == kHitArrange || drag.hover.area == kHitTrack)) {
-		float y = laneTop + drag.hover.track * song.trackHeight + 2;
+		float y = song.TrackTop(drag.hover.track) + 2;
 		fDraw->SetHighColor(ui_accent());
 		fDraw->SetPenSize(2);
 		fDraw->StrokeRect(BRect(0, y, bounds.Width(), y + song.trackHeight - 6));
@@ -569,8 +708,8 @@ ArrangeView::PaintArrange()
 		&& drag.hover.track >= 0) {
 		float beat = song.Snap(drag.hover.beat);
 		float x = BeatToX(beat);
-		float y = laneTop + drag.hover.track * song.trackHeight + 3;
-		BRect ghost(x, y, x + 8 * song.beatWidth, y + song.trackHeight - 7);
+		float y = song.TrackTop(drag.hover.track) + 3;
+		BRect ghost(x, y, x + 8 * song.beatWidth, y + song.trackHeight - 10);
 		fDraw->SetHighColor(ui_rgb(210, 210, 220));
 		fDraw->SetPenSize(2);
 		fDraw->StrokeRect(ghost);
@@ -667,39 +806,24 @@ ArrangeView::MouseDown(BPoint where)
 		return;
 	}
 
-	// Right-click on an automation lane still writes pan (shift: plugin).
-	// Everywhere else it selects the clip under the pointer and offers
-	// cut, copy, and paste. Paste keeps the playhead where it is.
+	// Right-click a node removes it. Everywhere else the click selects
+	// the clip under the pointer and offers cut, copy, and paste.
 	if (ui_secondary_click(this)) {
 		int track = song.TrackAt(where.y);
 		float beat = XToBeat(where.x);
 		if (beat < 0)
 			beat = 0;
-		if (song.showAuto && track >= 0 && where.y >= song.rulerHeight
-			&& where.y < Scrollbar().top) {
-			float row = song.rulerHeight + (float)track * song.trackHeight;
-			float lane = row + song.trackHeight - 16.f;
-			if (where.y >= lane && where.y < row + song.trackHeight) {
-				float span = 14.f;
-				float value = 1.f - (where.y - lane) / span;
-				if (value < 0.f)
-					value = 0.f;
-				if (value > 1.f)
-					value = 1.f;
-				int kind = 1;
-				BMessage* current = Window() != NULL
-					? Window()->CurrentMessage() : NULL;
-				int32 modifiers = 0;
-				if (current != NULL)
-					current->FindInt32("modifiers", &modifiers);
-				if ((modifiers & B_SHIFT_KEY) != 0)
-					kind = 2;
-				if (kind == 1)
-					value = value * 2.f - 1.f;
-				song.selectedTrack = track;
-				fStudio->AddAutoPoint(track, song.Snap(beat), value, kind);
-				return;
-			}
+		int laneTrack = -1;
+		int laneIndex = 0;
+		float laneTop = 0;
+		float laneBottom = 0;
+		if (song.AutoLaneAt(where.y, &laneTrack, &laneIndex, &laneTop, &laneBottom)) {
+			AutoLane spec = song.LaneSpec(laneTrack, laneIndex);
+			int index = AutoPointAt(laneTrack, spec, where, laneTop, laneBottom);
+			song.selectedTrack = laneTrack;
+			if (index >= 0)
+				DeleteAutoPoint(index);
+			return;
 		}
 		int clip = track >= 0 ? song.ClipAt(track, beat) : -1;
 		if (track >= 0)
@@ -717,6 +841,58 @@ ArrangeView::MouseDown(BPoint where)
 	if (beat < 0)
 		beat = 0;
 	int clip = track >= 0 ? song.ClipAt(track, beat) : -1;
+	int laneTrack = -1;
+	int laneIndex = 0;
+	float laneTop = 0;
+	float laneBottom = 0;
+	if (song.AutoLaneAt(where.y, &laneTrack, &laneIndex, &laneTop, &laneBottom)) {
+		int tool = song.tool;
+		AutoLane spec = song.LaneSpec(laneTrack, laneIndex);
+		float value = lane_value(spec, LaneValue(where.y, laneTop, laneBottom));
+		song.selectedTrack = laneTrack;
+		song.selectedClip = -1;
+		if (tool == kToolErase) {
+			int index = AutoPointAt(laneTrack, spec, where, laneTop, laneBottom);
+			if (index >= 0)
+				DeleteAutoPoint(index);
+			return;
+		}
+		if (tool == kToolPaint) {
+			fStudio->PushUndo();
+			int index = TouchAuto(song, laneTrack, spec, beat, value);
+			drag.kind = kDragAutoDraw;
+			drag.index = index;
+			drag.grab = beat;
+			drag.moved = true;
+			drag.origin = ConvertToScreen(where);
+			fAuto = index;
+			fReadout = true;
+			fReadBeat = beat;
+			fReadValue = value;
+			fStudio->InvalidateArrange();
+			return;
+		}
+		int index = AutoPointAt(laneTrack, spec, where, laneTop, laneBottom);
+		if (index < 0) {
+			beat = song.Snap(beat);
+			fStudio->PushUndo();
+			index = PlaceAutoPoint(song, laneTrack, spec, beat, value);
+			drag.moved = true;
+		} else {
+			beat = song.autos[(size_t)index].beat;
+			value = song.autos[(size_t)index].value;
+			drag.moved = false;
+		}
+		drag.kind = kDragAuto;
+		drag.index = index;
+		drag.origin = ConvertToScreen(where);
+		fAuto = index;
+		fReadout = true;
+		fReadBeat = beat;
+		fReadValue = value;
+		fStudio->InvalidateArrange();
+		return;
+	}
 	int32 clicks = 1;
 	if (Window() != NULL && Window()->CurrentMessage() != NULL)
 		Window()->CurrentMessage()->FindInt32("clicks", &clicks);
@@ -760,38 +936,6 @@ ArrangeView::MouseDown(BPoint where)
 		drag.origin = ConvertToScreen(where);
 		fStudio->InvalidateArrange();
 		return;
-	}
-
-	if (song.showAuto && track >= 0 && where.y >= song.rulerHeight
-		&& where.y < Scrollbar().top) {
-		float row = song.rulerHeight + (float)track * song.trackHeight;
-		float lane = row + song.trackHeight - 16.f;
-		if (where.y >= lane && where.y < row + song.trackHeight) {
-			float span = 14.f;
-			float value = 1.f - (where.y - lane) / span;
-			if (value < 0.f)
-				value = 0.f;
-			if (value > 1.f)
-				value = 1.f;
-			int kind = 0;
-			BMessage* current = Window() != NULL ? Window()->CurrentMessage() : NULL;
-			int32 buttons = 0;
-			int32 modifiers = 0;
-			if (current != NULL) {
-				current->FindInt32("buttons", &buttons);
-				current->FindInt32("modifiers", &modifiers);
-			}
-			// Right-click writes pan. Shift-click writes the first plugin knob.
-			if ((modifiers & B_SHIFT_KEY) != 0)
-				kind = 2;
-			else if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0)
-				kind = 1;
-			if (kind == 1)
-				value = value * 2.f - 1.f;
-			song.selectedTrack = track;
-			fStudio->AddAutoPoint(track, song.Snap(beat), value, kind);
-			return;
-		}
 	}
 
 	int tool = song.tool;
@@ -914,6 +1058,59 @@ ArrangeView::MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 		return;
 
 	BPoint screen = ConvertToScreen(where);
+	if (drag.kind == kDragAuto || drag.kind == kDragAutoDraw) {
+		Song& song = fStudio->GetSong();
+		if (drag.index < 0 || drag.index >= (int)song.autos.size())
+			return;
+		if (drag.kind == kDragAuto && !drag.moved) {
+			if (!ui_past_threshold(screen, drag.origin))
+				return;
+			fStudio->PushUndo();
+			drag.moved = true;
+		}
+		AutoPoint held = song.autos[(size_t)drag.index];
+		int track = held.track;
+		AutoLane spec;
+		spec.kind = held.kind;
+		spec.slot = held.slot;
+		spec.param = held.param;
+		int lane = song.LaneIndex(track, spec);
+		float top = 0;
+		float bottom = 0;
+		if (!song.LaneBounds(track, lane, &top, &bottom))
+			return;
+		float value = lane_value(spec, LaneValue(where.y, top, bottom));
+		float beat = XToBeat(where.x);
+		if (beat < 0.f)
+			beat = 0.f;
+		if (drag.kind == kDragAuto) {
+			beat = song.Snap(beat);
+			AutoPoint& point = song.autos[(size_t)drag.index];
+			point.beat = beat;
+			point.value = value;
+		} else {
+			float width = song.beatWidth < 1.f ? 1.f : song.beatWidth;
+			float step = 8.f / width;
+			if (step < 0.05f)
+				step = 0.05f;
+			float cursor = drag.grab;
+			float dir = beat >= cursor ? 1.f : -1.f;
+			int guard = 0;
+			while (guard < 40 && fabsf(beat - cursor) >= step) {
+				cursor += dir * step;
+				drag.index = TouchAuto(song, track, spec, cursor, value);
+				guard++;
+			}
+			drag.index = TouchAuto(song, track, spec, beat, value);
+		}
+		drag.grab = beat;
+		fAuto = drag.index;
+		fReadout = true;
+		fReadBeat = beat;
+		fReadValue = value;
+		fStudio->InvalidateArrange();
+		return;
+	}
 	if (drag.kind == kDragCutLine) {
 		Song& song = fStudio->GetSong();
 		float beat = XToBeat(where.x);
@@ -1003,10 +1200,23 @@ ArrangeView::MouseUp(BPoint where)
 				openTrack = clip.track;
 		}
 	}
+	if (drag.kind == kDragAuto || drag.kind == kDragAutoDraw)
+		fReadout = false;
 	fStudio->EndDrag(screen);
 	if (openTrack >= 0 && Window() != NULL) {
 		BMessage open(kMsgOpenMidi);
 		open.AddInt32("track", openTrack);
 		Window()->PostMessage(&open);
 	}
+}
+
+void
+ArrangeView::KeyDown(const char* bytes, int32 numBytes)
+{
+	if (numBytes > 0 && (bytes[0] == B_DELETE || bytes[0] == B_BACKSPACE)
+		&& fAuto >= 0) {
+		DeleteAutoPoint(fAuto);
+		return;
+	}
+	BView::KeyDown(bytes, numBytes);
 }

@@ -60,6 +60,26 @@ struct Clip {
 	}
 };
 
+// One automation lane under a track. Kind 0 is volume (fader position),
+// 1 is pan (-1..1), 2 is one plugin knob (0..1) at slot/param.
+struct AutoLane {
+	int			kind;
+	int			slot;
+	int			param;
+
+	AutoLane()
+		: kind(0), slot(0), param(0) {}
+
+	bool		Same(const AutoLane& other) const
+	{
+		if (kind != other.kind)
+			return false;
+		if (kind != 2)
+			return true;
+		return slot == other.slot && param == other.param;
+	}
+};
+
 struct Track {
 	BString		name;
 	rgb_color	color;
@@ -82,6 +102,8 @@ struct Track {
 	// the output it is showing (HDMI, and the other jacks on this machine).
 	BString		output;
 	bool		bus;
+	// Empty means one Volume lane while automation is open. At most two.
+	std::vector<AutoLane>	lanes;
 
 	Track()
 		:
@@ -203,12 +225,53 @@ struct MidiDevice {
 struct AutoPoint {
 	int			track;
 	int			kind;
+	int			slot;
+	int			param;
 	float		beat;
 	float		value;
 
 	AutoPoint()
-		: track(0), kind(0), beat(0), value(0.75f) {}
+		: track(0), kind(0), slot(0), param(0), beat(0), value(0.75f) {}
+
+	bool		Matches(int trackIndex, const AutoLane& lane) const
+	{
+		if (track != trackIndex || kind != lane.kind)
+			return false;
+		if (kind == 2 && (slot != lane.slot || param != lane.param))
+			return false;
+		return true;
+	}
 };
+
+inline float
+lane_clamp(float value, float lo, float hi)
+{
+	if (value < lo)
+		return lo;
+	if (value > hi)
+		return hi;
+	return value;
+}
+
+// Drawing space is 0 at the bottom of the lane and 1 at the top.
+inline float
+lane_norm(const AutoLane& lane, float value)
+{
+	if (lane.kind == 1)
+		return lane_clamp((value + 1.f) * 0.5f, 0.f, 1.f);
+	return lane_clamp(value, 0.f, 1.f);
+}
+
+inline float
+lane_value(const AutoLane& lane, float norm)
+{
+	norm = lane_clamp(norm, 0.f, 1.f);
+	if (lane.kind == 1)
+		return norm * 2.f - 1.f;
+	return norm;
+}
+
+void		lane_format(const AutoLane& lane, float value, char* buf, int size);
 
 // A location mark. beat is the timeline position. name is the session name.
 struct Mark {
@@ -251,7 +314,9 @@ enum DragKind {
 	kDragRange,
 	kDragCutLine,
 	kDragTrimStart,
-	kDragTrimEnd
+	kDragTrimEnd,
+	kDragAuto,
+	kDragAutoDraw
 };
 
 // Tools on the upper bar. Pointer moves clips. Splice joins.
@@ -328,8 +393,8 @@ public:
 	bool		rangeOn;
 	float		rangeStart;
 	float		rangeEnd;
-	// Bottom of each arrange lane. Kind 0 is gain, 1 is pan, 2 is the
-	// first plugin parameter.
+	// Automation lanes under each arrange track. The header picks Volume,
+	// Pan, or a plugin knob. A second lane can stack under the first.
 	bool		showAuto;
 	bool		beatTime;
 	int			beatUnit;
@@ -392,6 +457,26 @@ public:
 	void		CycleSnap();
 	const char*	SnapName() const;
 	int			TrackAt(float y) const;
+	// One lane is 56 px. Closed automation is 0.
+	float		AutoLaneHeight() const;
+	int			LaneCount(int track) const;
+	float		TrackExtent(int index) const;
+	float		TrackTop(int index) const;
+	AutoLane	LaneSpec(int track, int lane) const;
+	int			LaneIndex(int track, const AutoLane& lane) const;
+	bool		LaneBounds(int track, int lane, float* top, float* bottom) const;
+	// lane receives the lane under the clip row. False on the clip row.
+	bool		AutoLaneAt(float y, int* track, int* lane, float* top,
+					float* bottom) const;
+	// No points holds the fader, the pan knob, or the plugin knob.
+	float		ValueAt(int track, const AutoLane& lane, float beat) const;
+	float		VolumeAt(int track, float beat) const;
+	const char*	LaneLabel(int track, const AutoLane& lane, char* buf,
+					int size) const;
+	void		SetLane(int track, int lane, const AutoLane& spec);
+	void		AddLane(int track);
+	void		RemoveLane(int track, int lane);
+	void		RevealLane(int track, const AutoLane& spec);
 	int			ClipAt(int track, float beat) const;
 	int			SplitAt(float beat);
 	// Trim and move keep the source offset with the audio. A false return

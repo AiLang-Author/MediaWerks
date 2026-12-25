@@ -2,6 +2,7 @@
 #define MEDIAWERKS_FADER_SCALE_H
 
 #include <cmath>
+#include <cstdio>
 
 // Studio One channel scale. 0 dB is 0.75. +10 dB is the top of the drawing.
 // Ardour's max-gain is +6 dB. A write past that ceiling sticks there.
@@ -76,6 +77,18 @@ gain_from_fader(float pos)
 	if (db <= -90.f)
 		return 0.f;
 	return powf(10.f, db * 0.05f);
+}
+
+inline void
+fader_format(float pos, char* buf, int size)
+{
+	if (buf == NULL || size < 2)
+		return;
+	float db = fader_db(pos);
+	if (db <= -90.f)
+		snprintf(buf, (size_t)size, "-inf");
+	else
+		snprintf(buf, (size_t)size, "%+.1f dB", db);
 }
 
 #endif
