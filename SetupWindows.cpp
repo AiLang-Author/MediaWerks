@@ -21,6 +21,7 @@
 #include "Commands.h"
 #include "Engine.h"
 #include "Song.h"
+#include "Ui.h"
 
 enum {
 	kApplyOptions	= 'apop',
@@ -581,37 +582,98 @@ private:
 class RollView : public BView {
 public:
 	RollView(BRect frame, BMessenger target, int track, rgb_color color,
-		int beatsPerBar, float beat0, float beat1,
-		const std::vector<MidiNote>& notes)
+		int beatsPerBar, float songBeats, float bpm, float beatWidth,
+		float viewBeat, float playhead, const std::vector<MidiNote>& notes)
 		:
 		BView(frame, "roll", B_FOLLOW_NONE, B_WILL_DRAW | B_NAVIGABLE),
 		fTarget(target),
 		fTrack(track),
 		fColor(color),
 		fBeatsPerBar(beatsPerBar > 0 ? beatsPerBar : 4),
-		fBeat0(beat0),
-		fBeat1(beat1 > beat0 ? beat1 : beat0 + 16.f),
-		fPitchLo(48),
-		fPitchHi(71),
+		fSongEnd(songBeats > 1.f ? songBeats : 4.f),
+		fViewBeat(viewBeat > 0.f ? viewBeat : 0.f),
+		fBpm(bpm >= 1.f ? bpm : 120.f),
+		fBeatWidth(beatWidth >= 4.f ? beatWidth : 16.f),
+		fPlayhead(playhead > 0.f ? playhead : 0.f),
+		fPitchLo(21),
+		fPitchHi(108),
 		fNotes(notes),
 		fSelected(-1),
 		fKeyPitch(-1),
 		fHoverPitch(-1),
 		fCursorBeat(0),
 		fCursorSet(false),
-		fHasClipboard(false)
+		fHasClipboard(false),
+		fTopPitch(60),
+		fScrollDrag(0),
+		fScrollGrab(60),
+		fScrollGrabBeat(0.f),
+		fScrollY(0),
+		fScrollX(0),
+		fDragNote(0),
+		fDragPitch(60),
+		fDragBeat(0.f),
+		fDragLength(1.f),
+		fGrabBeat(0.f),
+		fDragMoved(false)
 	{
+		// A0 through C8. C3 sits on the bottom of the first view.
+		// Beat 0 is bar 1, same as the arrange. Zoom changes pixels per beat.
 		SetViewColor(ui_rgb(28, 30, 34));
+		fTopPitch = 48 + VisibleRows() - 1;
+		ClampTop();
+		ClampView();
 	}
 
 	void AttachedToWindow()
 	{
 		BView::AttachedToWindow();
 		MakeFocus(true);
+		ClampTop();
+		ClampView();
+	}
+
+	void FrameResized(float width, float height)
+	{
+		(void)width;
+		(void)height;
+		ClampTop();
+		ClampView();
+		Invalidate();
 	}
 
 	void MouseDown(BPoint where)
 	{
+		BRect across = HScrollbarRect();
+		if (across.Contains(where)) {
+			MakeFocus(true);
+			BRect thumb = HThumbRect();
+			if (thumb.Contains(where)) {
+				fScrollDrag = 2;
+				fScrollGrabBeat = fViewBeat;
+				fScrollX = where.x;
+				SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+			} else if (where.x < thumb.left)
+				ScrollBeats(-ViewSpan());
+			else
+				ScrollBeats(ViewSpan());
+			return;
+		}
+		BRect bar = ScrollbarRect();
+		if (bar.Contains(where)) {
+			MakeFocus(true);
+			BRect thumb = ThumbRect();
+			if (thumb.Contains(where)) {
+				fScrollDrag = 1;
+				fScrollGrab = fTopPitch;
+				fScrollY = where.y;
+				SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+			} else if (where.y < thumb.top)
+				ScrollByRows(VisibleRows() - 1);
+			else
+				ScrollByRows(1 - VisibleRows());
+			return;
+		}
 		if (where.y < kRuler)
 			return;
 		int pitch = PitchAt(where.y);
@@ -636,8 +698,12 @@ public:
 			return;
 		}
 
-		float beat = floorf(BeatAt(where.x));
-		if (beat < fBeat0 || beat >= fBeat1)
+		float beat = SnapBeat(BeatAt(where.x));
+		if (beat < fViewBeat - 0.001f || beat >= fViewBeat + ViewSpan() + 0.001f)
+			return;
+		if (beat < 0.f)
+			beat = 0.f;
+		if (beat >= fSongEnd)
 			return;
 		fKeyPitch = pitch;
 		fCursorBeat = beat;
@@ -671,6 +737,17 @@ public:
 		if (hit >= 0) {
 			fSelected = hit;
 			fKeyPitch = fNotes[hit].pitch;
+			fDragNote = 1;
+			BRect note = NoteRect(fNotes[hit]);
+			if (note.Width() > 14.f && where.x >= note.right - 6.f)
+				fDragNote = 2;
+			fDragOrigin = where;
+			fDragMoved = false;
+			fDragPitch = fNotes[hit].pitch;
+			fDragBeat = fNotes[hit].startBeat;
+			fDragLength = fNotes[hit].lengthBeats;
+			fGrabBeat = BeatAt(where.x) - fNotes[hit].startBeat;
+			SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 			Invalidate();
 			return;
 		}
@@ -678,19 +755,118 @@ public:
 		note.track = fTrack;
 		note.pitch = pitch;
 		note.startBeat = beat;
-		note.lengthBeats = 1.f;
+		note.lengthBeats = GridSnap();
+		if (note.lengthBeats < 0.25f)
+			note.lengthBeats = 0.25f;
 		note.velocity = 96;
-		SendAdd(note);
+		if (!SendAdd(note))
+			return;
 		fNotes.push_back(note);
 		fSelected = (int)fNotes.size() - 1;
+		float end = note.startBeat + note.lengthBeats;
+		if (end > fSongEnd)
+			fSongEnd = ceilf(end / (float)fBeatsPerBar) * (float)fBeatsPerBar;
 		Invalidate();
+	}
+
+	void MouseUp(BPoint where)
+	{
+		(void)where;
+		if (fDragNote != 0 && fSelected >= 0 && fSelected < (int)fNotes.size()) {
+			MidiNote& note = fNotes[fSelected];
+			bool same = !fDragMoved
+				|| (note.pitch == fDragPitch
+					&& fabsf(note.startBeat - fDragBeat) < 0.001f
+					&& fabsf(note.lengthBeats - fDragLength) < 0.001f);
+			if (!same) {
+				MidiNote next = note;
+				if (!SendMove(fDragPitch, fDragBeat, next)) {
+					note.pitch = fDragPitch;
+					note.startBeat = fDragBeat;
+					note.lengthBeats = fDragLength;
+				} else {
+					float end = note.startBeat + note.lengthBeats;
+					if (end > fSongEnd) {
+						fSongEnd = ceilf(end / (float)fBeatsPerBar)
+							* (float)fBeatsPerBar;
+					}
+				}
+			}
+			Invalidate();
+		}
+		fDragNote = 0;
+		fScrollDrag = 0;
 	}
 
 	void MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 	{
 		(void)message;
+		fPointer = where;
+		if (fDragNote != 0 && fSelected >= 0 && fSelected < (int)fNotes.size()) {
+			if (!fDragMoved) {
+				if (fabsf(where.x - fDragOrigin.x) < 3.f
+					&& fabsf(where.y - fDragOrigin.y) < 3.f)
+					return;
+				fDragMoved = true;
+			}
+			MidiNote& note = fNotes[fSelected];
+			if (fDragNote == 2) {
+				float end = SnapCeil(BeatAt(where.x));
+				float length = end - note.startBeat;
+				float minLength = GridSnap();
+				if (minLength < 0.125f)
+					minLength = 0.125f;
+				if (length < minLength)
+					length = minLength;
+				note.lengthBeats = length;
+			} else {
+				int nextPitch = PitchAt(where.y);
+				if (nextPitch >= fPitchLo && nextPitch <= fPitchHi) {
+					note.pitch = nextPitch;
+					fKeyPitch = nextPitch;
+				}
+				float nextBeat = SnapBeat(BeatAt(where.x) - fGrabBeat);
+				if (nextBeat < 0.f)
+					nextBeat = 0.f;
+				note.startBeat = nextBeat;
+			}
+			Invalidate();
+			return;
+		}
+		if (fScrollDrag == 1) {
+			int all = fPitchHi - fPitchLo + 1;
+			int vis = VisibleRows();
+			int maxOffset = all - vis;
+			BRect bar = ScrollbarRect();
+			float thumbH = ThumbRect().Height();
+			float travel = bar.Height() - thumbH;
+			int delta = 0;
+			if (travel > 1.f && maxOffset > 0)
+				delta = (int)roundf((where.y - fScrollY) / travel * maxOffset);
+			fTopPitch = fScrollGrab - delta;
+			ClampTop();
+			Invalidate();
+			return;
+		}
+		if (fScrollDrag == 2) {
+			float maxBeat = fSongEnd - ViewSpan();
+			if (maxBeat < 0.f)
+				maxBeat = 0.f;
+			BRect across = HScrollbarRect();
+			float thumbW = HThumbRect().Width();
+			float travel = across.Width() - thumbW;
+			float delta = 0.f;
+			if (travel > 1.f && maxBeat > 0.f)
+				delta = (where.x - fScrollX) / travel * maxBeat;
+			fViewBeat = fScrollGrabBeat + delta;
+			ClampView();
+			Invalidate();
+			return;
+		}
 		int pitch = -1;
-		if (transit != B_EXITED_VIEW && where.y >= kRuler)
+		if (transit != B_EXITED_VIEW && where.y >= kRuler
+			&& !ScrollbarRect().Contains(where)
+			&& !HScrollbarRect().Contains(where))
 			pitch = PitchAt(where.y);
 		if (pitch < fPitchLo || pitch > fPitchHi)
 			pitch = -1;
@@ -698,6 +874,118 @@ public:
 			return;
 		fHoverPitch = pitch;
 		Invalidate();
+	}
+
+	void MessageReceived(BMessage* message)
+	{
+		if (message->what == '_MWC') {
+			float dx = 0.f;
+			float dy = 0.f;
+			message->FindFloat("be:wheel_delta_x", &dx);
+			message->FindFloat("be:wheel_delta_y", &dy);
+			int32 modifiers = 0;
+			message->FindInt32("modifiers", &modifiers);
+			bool shift = (modifiers & B_SHIFT_KEY) != 0;
+			bool command = (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY)) != 0;
+			if (command && dy != 0.f) {
+				ZoomAt(dy > 0.f ? -1 : 1, BeatAt(fPointer.x));
+				return;
+			}
+			if (dx != 0.f || (shift && dy != 0.f)) {
+				float step = dx != 0.f ? dx : dy;
+				float page = (float)fBeatsPerBar;
+				if (page < 1.f)
+					page = 1.f;
+				ScrollBeats(step > 0.f ? -page : page);
+				return;
+			}
+			if (dy != 0.f)
+				ScrollByRows(dy > 0.f ? -3 : 3);
+			return;
+		}
+		BView::MessageReceived(message);
+	}
+
+	void ZoomBy(int direction)
+	{
+		ZoomAt(direction, fViewBeat + ViewSpan() * 0.5f);
+	}
+
+	float SnapStep() const
+	{
+		return GridSnap();
+	}
+
+	void ZoomText(char* out, size_t size) const
+	{
+		if (out == NULL || size == 0)
+			return;
+		float bars = ViewSpan() / (float)fBeatsPerBar;
+		if (bars < 0.1f)
+			bars = 0.1f;
+		if (bars >= 10.f)
+			snprintf(out, size, "%.0f bars", bars);
+		else
+			snprintf(out, size, "%.1f bars", bars);
+	}
+
+	void SetPlayhead(float beat, bool follow)
+	{
+		if (fDragNote != 0)
+			follow = false;
+		if (beat < 0.f)
+			beat = 0.f;
+		float oldBeat = fPlayhead;
+		float oldView = fViewBeat;
+		fPlayhead = beat;
+		if (follow) {
+			float span = ViewSpan();
+			float right = fViewBeat + span;
+			if (beat < fViewBeat + span * 0.02f || beat > right - span * 0.08f) {
+				fViewBeat = beat - span * 0.3f;
+				ClampView();
+			}
+		}
+		if (fabsf(fPlayhead - oldBeat) < 0.0001f
+			&& fabsf(fViewBeat - oldView) < 0.0001f)
+			return;
+		if (fabsf(fViewBeat - oldView) > 0.0001f) {
+			Invalidate();
+			return;
+		}
+		InvalidateColumn(oldBeat);
+		InvalidateColumn(fPlayhead);
+	}
+
+	void NudgeSelected(float dBeat, int dPitch)
+	{
+		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+			return;
+		MidiNote next = fNotes[fSelected];
+		next.pitch += dPitch;
+		if (next.pitch < fPitchLo || next.pitch > fPitchHi)
+			return;
+		next.startBeat += dBeat;
+		if (next.startBeat < 0.f)
+			next.startBeat = 0.f;
+		if (!SendMove(fNotes[fSelected].pitch, fNotes[fSelected].startBeat, next))
+			return;
+		fNotes[fSelected] = next;
+		fKeyPitch = next.pitch;
+		if (next.pitch > fTopPitch)
+			fTopPitch = next.pitch;
+		if (next.pitch < BottomPitch())
+			fTopPitch = next.pitch + VisibleRows() - 1;
+		ClampTop();
+		float end = next.startBeat + next.lengthBeats;
+		if (end > fSongEnd)
+			fSongEnd = ceilf(end / (float)fBeatsPerBar) * (float)fBeatsPerBar;
+		if (next.startBeat < fViewBeat || next.startBeat > fViewBeat + ViewSpan())
+			fViewBeat = next.startBeat - ViewSpan() * 0.25f;
+		ClampView();
+		Invalidate();
+		if (Window() != NULL)
+			Window()->PostMessage(kMsgMidiBars);
 	}
 
 	void CopySelected()
@@ -725,9 +1013,11 @@ public:
 			? fCursorBeat
 			: fClipboard.startBeat + fClipboard.lengthBeats;
 		place = floorf(place);
-		if (place < fBeat0)
-			place = fBeat0;
-		float last = floorf(fBeat1 - 0.001f);
+		if (place < 0.f)
+			place = 0.f;
+		float last = floorf(fSongEnd - 1.f);
+		if (last < 0.f)
+			last = 0.f;
 		if (place > last)
 			place = last;
 		MidiNote note = fClipboard;
@@ -737,7 +1027,8 @@ public:
 			note.lengthBeats = 1.f;
 		if (note.pitch < 0 || note.pitch > 127)
 			return;
-		SendAdd(note);
+		if (!SendAdd(note))
+			return;
 		fNotes.push_back(note);
 		fSelected = (int)fNotes.size() - 1;
 		fKeyPitch = note.pitch;
@@ -751,11 +1042,8 @@ public:
 		if (fSelected < 0 || fSelected >= (int)fNotes.size())
 			return;
 		const MidiNote& note = fNotes[fSelected];
-		BMessage message(kMsgDeleteNote);
-		message.AddInt32("track", note.track);
-		message.AddInt32("pitch", note.pitch);
-		message.AddFloat("start", note.startBeat);
-		fTarget.SendMessage(&message);
+		if (!SendDelete(note))
+			return;
 		fNotes.erase(fNotes.begin() + fSelected);
 		fSelected = -1;
 		Invalidate();
@@ -765,15 +1053,16 @@ public:
 	{
 		(void)update;
 		BRect bounds = Bounds();
-		int rows = fPitchHi - fPitchLo + 1;
-		float rowH = (bounds.Height() - kRuler) / rows;
-		if (rowH < 1.f)
-			return;
+		int topPitch = fTopPitch;
+		int bottomPitch = BottomPitch();
+		float keysBottom = kRuler + VisibleRows() * kKeyH;
+		float gridRight = GridRight();
 		int highlight = HighlightPitch();
-		SetFontSize(11);
+		SetHighColor(ui_rgb(28, 30, 34));
+		FillRect(bounds);
 
-		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
-			float top = PitchTop(pitch, rowH);
+		for (int pitch = topPitch; pitch >= bottomPitch; pitch--) {
+			float top = PitchTop(pitch);
 			bool natural = IsNatural(pitch);
 			rgb_color row = natural ? ui_rgb(46, 48, 54) : ui_rgb(30, 32, 36);
 			if (pitch == highlight)
@@ -781,16 +1070,14 @@ public:
 			else if (pitch == fHoverPitch)
 				row = Blend(row, ui_rgb(255, 255, 255), 0.06f);
 			SetHighColor(row);
-			FillRect(BRect(kGutter, top, bounds.right, top + rowH));
+			FillRect(BRect(kGutter, top, gridRight, top + kKeyH));
 		}
 
-		SetHighColor(ui_rgb(236, 234, 226));
-		FillRect(BRect(0, kRuler, kGutter - 1, bounds.bottom));
-		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+		for (int pitch = topPitch; pitch >= bottomPitch; pitch--) {
 			if (!IsNatural(pitch))
 				continue;
-			float top = PitchTop(pitch, rowH);
-			float bottom = top + rowH;
+			float top = PitchTop(pitch);
+			float bottom = top + kKeyH;
 			rgb_color key = ui_rgb(236, 234, 226);
 			if (pitch == highlight)
 				key = Blend(key, fColor, 0.42f);
@@ -801,32 +1088,32 @@ public:
 			SetHighColor(ui_rgb(168, 162, 150));
 			StrokeLine(BPoint(0, bottom), BPoint(kGutter - 1, bottom));
 		}
-		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+		for (int pitch = topPitch; pitch >= bottomPitch; pitch--) {
 			if (IsNatural(pitch))
 				continue;
-			float top = PitchTop(pitch, rowH);
-			float bottom = top + rowH;
+			float top = PitchTop(pitch);
+			float bottom = top + kKeyH;
 			rgb_color key = ui_rgb(24, 24, 28);
 			if (pitch == highlight)
 				key = Blend(key, fColor, 0.62f);
 			else if (pitch == fHoverPitch)
 				key = ui_rgb(58, 58, 66);
 			SetHighColor(key);
-			FillRect(BRect(0, top + 1.f, kBlack, bottom - 1.f));
+			FillRect(BRect(0, top, kBlack, bottom - 1.f));
 			SetHighColor(Blend(key, ui_rgb(255, 255, 255), 0.28f));
-			StrokeLine(BPoint(0, top + 1.f), BPoint(kBlack, top + 1.f));
+			StrokeLine(BPoint(0, top), BPoint(kBlack, top));
 		}
-		SetFontSize(10);
-		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+		SetFontSize(8);
+		for (int pitch = topPitch; pitch >= bottomPitch; pitch--) {
 			bool named = (pitch % 12) == 0 || pitch == highlight;
 			if (!named && !PitchOccupied(pitch))
 				continue;
-			float top = PitchTop(pitch, rowH);
+			float top = PitchTop(pitch);
 			if (PitchOccupied(pitch) && pitch != highlight) {
-				float mark = IsNatural(pitch) ? kGutter - 5.f : kBlack - 4.f;
+				float mark = IsNatural(pitch) ? kGutter - 4.f : kBlack - 3.f;
 				float right = IsNatural(pitch) ? kGutter - 1.f : kBlack;
 				SetHighColor(fColor);
-				FillRect(BRect(mark, top + 2.f, right, top + rowH - 2.f));
+				FillRect(BRect(mark, top + 1.f, right, top + kKeyH - 2.f));
 			}
 			if (!named)
 				continue;
@@ -837,53 +1124,123 @@ public:
 			SetHighColor(black && pitch == highlight
 				? ui_rgb(255, 255, 255)
 				: ui_rgb(32, 30, 28));
-			float x = black && pitch == highlight ? 4.f : kBlack + 4.f;
-			DrawString(label, BPoint(x, top + rowH - 4.f));
+			float x = black && pitch == highlight ? 3.f : kBlack + 3.f;
+			DrawString(label, BPoint(x, top + kKeyH - 1.f));
 		}
 
 		SetFontSize(11);
 		SetHighColor(ui_rgb(22, 24, 28));
 		FillRect(BRect(0, 0, bounds.right, kRuler - 1));
-		float span = fBeat1 - fBeat0;
-		if (span < 1.f)
-			span = 1.f;
-		for (float beat = fBeat0; beat <= fBeat1; beat += 1.f) {
+		SetFontSize(9);
+		SetHighColor(ui_rgb(236, 240, 246));
+		char tempo[24];
+		snprintf(tempo, sizeof(tempo), "%.0f BPM", fBpm);
+		DrawString(tempo, BPoint(4.f, 14.f));
+		SetFontSize(11);
+		float span = ViewSpan();
+		float snap = GridSnap();
+		if (snap < 0.05f)
+			snap = 0.05f;
+		float first = floorf(fViewBeat / snap) * snap;
+		float last = fViewBeat + span;
+		int steps = (int)ceilf((last - first) / snap) + 1;
+		if (steps > 4000)
+			steps = 4000;
+		for (int step = 0; step <= steps; step++) {
+			float beat = first + (float)step * snap;
+			if (beat + 0.001f < fViewBeat)
+				continue;
 			float x = BeatX(beat);
-			bool bar = fBeatsPerBar > 0
-				&& ((int)beat % fBeatsPerBar) == 0;
-			SetHighColor(bar ? ui_rgb(92, 96, 104) : ui_rgb(52, 54, 60));
-			StrokeLine(BPoint(x, kRuler), BPoint(x, bounds.bottom));
+			if (x < kGutter - 0.5f || x > gridRight + 0.5f)
+				continue;
+			int whole = (int)floorf(beat + 0.001f);
+			bool onBeat = fabsf(beat - (float)whole) < snap * 0.2f;
+			bool bar = onBeat && fBeatsPerBar > 0
+				&& (whole % fBeatsPerBar) == 0 && beat <= fSongEnd + 0.001f;
+			bool past = beat > fSongEnd + 0.001f;
+			if (past)
+				continue;
+			if (bar)
+				SetHighColor(ui_rgb(92, 96, 104));
+			else if (onBeat)
+				SetHighColor(ui_rgb(52, 54, 60));
+			else
+				SetHighColor(ui_rgb(40, 42, 48));
+			StrokeLine(BPoint(x, kRuler), BPoint(x, keysBottom));
 			if (!bar)
 				continue;
 			SetHighColor(ui_rgb(210, 212, 216));
-			int number = (int)beat / fBeatsPerBar + 1;
+			int number = whole / fBeatsPerBar + 1;
 			char text[16];
 			snprintf(text, sizeof(text), "%d", number);
 			DrawString(text, BPoint(x + 3, kRuler - 6));
 		}
 
 		for (int i = 0; i < (int)fNotes.size(); i++) {
-			if (fNotes[i].pitch < fPitchLo || fNotes[i].pitch > fPitchHi)
+			if (fNotes[i].pitch < bottomPitch || fNotes[i].pitch > topPitch)
 				continue;
 			BRect note = NoteRect(fNotes[i]);
-			if (note.right < kGutter)
+			if (note.right < kGutter || note.left > gridRight)
 				continue;
 			SetHighColor(fColor);
 			FillRect(note);
 			SetHighColor(i == fSelected
 				? ui_rgb(255, 255, 255) : ui_rgb(20, 16, 28));
 			StrokeRect(note);
+			if (i == fSelected && note.Width() > 10.f) {
+				SetHighColor(ui_rgb(255, 255, 255));
+				StrokeLine(BPoint(note.right - 2.f, note.top + 1.f),
+					BPoint(note.right - 2.f, note.bottom - 1.f));
+			}
+		}
+
+		float head = BeatX(fPlayhead);
+		if (head >= kGutter && head <= gridRight) {
+			SetHighColor(ui_playhead());
+			SetPenSize(2);
+			StrokeLine(BPoint(head, 0), BPoint(head, keysBottom));
+			SetPenSize(1);
+			FillTriangle(BPoint(head - 5, 0), BPoint(head + 5, 0),
+				BPoint(head, 8));
+		}
+
+		if (NeedsScroll()) {
+			BRect bar = ScrollbarRect();
+			SetHighColor(ui_rgb(18, 18, 20));
+			FillRect(bar);
+			BRect thumb = ThumbRect();
+			SetHighColor(ui_rgb(90, 90, 100));
+			FillRect(BRect(thumb.left + 2.f, thumb.top + 2.f,
+				thumb.right - 2.f, thumb.bottom - 2.f));
+		}
+		if (NeedsHScroll()) {
+			BRect across = HScrollbarRect();
+			SetHighColor(ui_rgb(52, 56, 66));
+			FillRect(across);
+			BRect thumb = HThumbRect();
+			SetHighColor(ui_rgb(226, 230, 236));
+			FillRect(BRect(thumb.left + 2.f, thumb.top + 2.f,
+				thumb.right - 2.f, thumb.bottom - 2.f));
+		}
+		if (NeedsScroll() && NeedsHScroll()) {
+			SetHighColor(ui_rgb(18, 18, 20));
+			FillRect(BRect(bounds.right - kScrollW, bounds.bottom - kHScroll + 1.f,
+				bounds.right, bounds.bottom));
 		}
 
 		SetHighColor(ui_rgb(70, 74, 82));
-		StrokeLine(BPoint(kGutter, 0), BPoint(kGutter, bounds.bottom));
+		StrokeLine(BPoint(kGutter, 0), BPoint(kGutter, keysBottom));
 		StrokeLine(BPoint(0, kRuler), BPoint(bounds.right, kRuler));
 	}
 
 private:
+	// 88 * 9px is 792, so a keyboard about 800px tall shows A0 through C8.
 	static constexpr float kGutter = 78.f;
 	static constexpr float kBlack = 46.f;
 	static constexpr float kRuler = 22.f;
+	static constexpr float kKeyH = 9.f;
+	static constexpr float kScrollW = 14.f;
+	static constexpr float kHScroll = 14.f;
 
 	static rgb_color Blend(rgb_color a, rgb_color b, float t)
 	{
@@ -913,50 +1270,263 @@ private:
 		return names[pitch % 12];
 	}
 
-	float PitchTop(int pitch, float rowH) const
+	int VisibleRows() const
 	{
-		return kRuler + (fPitchHi - pitch) * rowH;
+		float body = GridBottom() - kRuler;
+		int rows = (int)(body / kKeyH);
+		if (rows < 1)
+			rows = 1;
+		int all = fPitchHi - fPitchLo + 1;
+		if (rows > all)
+			rows = all;
+		return rows;
+	}
+
+	int BottomPitch() const
+	{
+		return fTopPitch - VisibleRows() + 1;
+	}
+
+	void ClampTop()
+	{
+		int minTop = fPitchLo + VisibleRows() - 1;
+		if (minTop > fPitchHi)
+			minTop = fPitchHi;
+		if (fTopPitch > fPitchHi)
+			fTopPitch = fPitchHi;
+		if (fTopPitch < minTop)
+			fTopPitch = minTop;
+	}
+
+	void ScrollByRows(int rows)
+	{
+		fTopPitch += rows;
+		ClampTop();
+		Invalidate();
+	}
+
+	// Width of the time grid. Kept off GridRight() so the scrollbar test
+	// cannot recurse through the visible page.
+	float TimeWidth() const
+	{
+		float width = Bounds().Width() - kGutter - kScrollW;
+		if (width < 1.f)
+			width = 1.f;
+		return width;
+	}
+
+	float ViewSpan() const
+	{
+		float page = TimeWidth() / fBeatWidth;
+		if (page < 0.25f)
+			page = 0.25f;
+		return page;
+	}
+
+	float GridSnap() const
+	{
+		if (fBeatWidth >= 64.f)
+			return 0.125f;
+		if (fBeatWidth >= 32.f)
+			return 0.25f;
+		if (fBeatWidth >= 16.f)
+			return 0.5f;
+		return 1.f;
+	}
+
+	float SnapBeat(float beat) const
+	{
+		float grid = GridSnap();
+		if (grid < 0.05f)
+			grid = 0.05f;
+		float snapped = floorf(beat / grid + 0.0001f) * grid;
+		if (snapped < 0.f)
+			snapped = 0.f;
+		return snapped;
+	}
+
+	float SnapCeil(float beat) const
+	{
+		float grid = GridSnap();
+		if (grid < 0.05f)
+			grid = 0.05f;
+		float snapped = ceilf((beat - 0.001f) / grid) * grid;
+		if (snapped < grid)
+			snapped = grid;
+		return snapped;
+	}
+
+	void ZoomAt(int direction, float anchor)
+	{
+		float x = BeatX(anchor);
+		float factor = direction > 0 ? 1.25f : 0.8f;
+		float next = fBeatWidth * factor;
+		if (next < 4.f)
+			next = 4.f;
+		if (next > 128.f)
+			next = 128.f;
+		if (fabsf(next - fBeatWidth) < 0.05f)
+			return;
+		fBeatWidth = next;
+		fViewBeat = anchor - (x - kGutter) / fBeatWidth;
+		ClampView();
+		Invalidate();
+		if (Window() != NULL)
+			Window()->PostMessage(kMsgMidiBars);
+	}
+
+	void InvalidateColumn(float beat)
+	{
+		float x = BeatX(beat);
+		if (x < kGutter - 8.f || x > GridRight() + 8.f)
+			return;
+		Invalidate(BRect(x - 8.f, 0, x + 8.f, Bounds().bottom));
+	}
+
+	void ClampView()
+	{
+		float maxBeat = fSongEnd - ViewSpan();
+		if (maxBeat < 0.f)
+			maxBeat = 0.f;
+		if (fViewBeat < 0.f)
+			fViewBeat = 0.f;
+		if (fViewBeat > maxBeat)
+			fViewBeat = maxBeat;
+	}
+
+	void ScrollBeats(float delta)
+	{
+		fViewBeat += delta;
+		ClampView();
+		Invalidate();
+	}
+
+	bool NeedsScroll() const
+	{
+		return VisibleRows() < (fPitchHi - fPitchLo + 1);
+	}
+
+	bool NeedsHScroll() const
+	{
+		return fSongEnd > ViewSpan() + 0.05f;
+	}
+
+	float GridBottom() const
+	{
+		if (!NeedsHScroll())
+			return Bounds().bottom;
+		return Bounds().bottom - kHScroll;
+	}
+
+	float GridRight() const
+	{
+		if (!NeedsScroll())
+			return Bounds().right;
+		return Bounds().right - kScrollW;
+	}
+
+	BRect ScrollbarRect() const
+	{
+		if (!NeedsScroll())
+			return BRect(-1, -1, -1, -1);
+		BRect bounds = Bounds();
+		float bottom = GridBottom();
+		if (bottom < kRuler)
+			bottom = kRuler;
+		return BRect(bounds.right - kScrollW, kRuler, bounds.right, bottom);
+	}
+
+	BRect HScrollbarRect() const
+	{
+		if (!NeedsHScroll())
+			return BRect(-1, -1, -1, -1);
+		BRect bounds = Bounds();
+		return BRect(kGutter, bounds.bottom - kHScroll + 1.f, GridRight(),
+			bounds.bottom);
+	}
+
+	BRect HThumbRect() const
+	{
+		BRect bar = HScrollbarRect();
+		float span = ViewSpan();
+		float song = fSongEnd;
+		if (song < span)
+			song = span;
+		float thumbW = bar.Width() * span / song;
+		if (thumbW < 18.f)
+			thumbW = 18.f;
+		if (thumbW > bar.Width())
+			thumbW = bar.Width();
+		float maxBeat = song - span;
+		if (maxBeat < 0.f)
+			maxBeat = 0.f;
+		float travel = bar.Width() - thumbW;
+		float x = bar.left;
+		if (maxBeat > 0.f)
+			x += (fViewBeat / maxBeat) * travel;
+		return BRect(x, bar.top, x + thumbW, bar.bottom);
+	}
+
+	BRect ThumbRect() const
+	{
+		BRect bar = ScrollbarRect();
+		int all = fPitchHi - fPitchLo + 1;
+		int vis = VisibleRows();
+		if (vis >= all)
+			return bar;
+		float thumbH = bar.Height() * (float)vis / (float)all;
+		if (thumbH < 18.f)
+			thumbH = 18.f;
+		if (thumbH > bar.Height())
+			thumbH = bar.Height();
+		int maxOffset = all - vis;
+		int offset = fPitchHi - fTopPitch;
+		if (offset < 0)
+			offset = 0;
+		if (offset > maxOffset)
+			offset = maxOffset;
+		float travel = bar.Height() - thumbH;
+		float y = bar.top;
+		if (maxOffset > 0)
+			y += (offset / (float)maxOffset) * travel;
+		return BRect(bar.left, y, bar.right, y + thumbH);
+	}
+
+	float PitchTop(int pitch) const
+	{
+		return kRuler + (fTopPitch - pitch) * kKeyH;
 	}
 
 	int PitchAt(float y) const
 	{
-		int rows = fPitchHi - fPitchLo + 1;
-		float rowH = (Bounds().Height() - kRuler) / rows;
-		if (rowH < 1.f)
+		if (y < kRuler)
 			return -1;
-		return fPitchHi - (int)((y - kRuler) / rowH);
+		int pitch = fTopPitch - (int)((y - kRuler) / kKeyH);
+		if (pitch > fTopPitch || pitch < BottomPitch())
+			return -1;
+		return pitch;
 	}
 
 	float BeatX(float beat) const
 	{
-		float span = fBeat1 - fBeat0;
-		if (span < 1.f)
-			span = 1.f;
-		float width = Bounds().Width() - kGutter;
-		if (width < 1.f)
-			width = 1.f;
-		return kGutter + (beat - fBeat0) / span * width;
+		float span = ViewSpan();
+		float width = TimeWidth();
+		return kGutter + (beat - fViewBeat) / span * width;
 	}
 
 	float BeatAt(float x) const
 	{
-		float span = fBeat1 - fBeat0;
-		if (span < 1.f)
-			span = 1.f;
-		float width = Bounds().Width() - kGutter;
-		if (width < 1.f)
-			return fBeat0;
-		return fBeat0 + (x - kGutter) / width * span;
+		float span = ViewSpan();
+		float width = TimeWidth();
+		return fViewBeat + (x - kGutter) / width * span;
 	}
 
 	BRect NoteRect(const MidiNote& note) const
 	{
-		int rows = fPitchHi - fPitchLo + 1;
-		float rowH = (Bounds().Height() - kRuler) / rows;
-		float top = PitchTop(note.pitch, rowH);
+		float top = PitchTop(note.pitch);
 		float left = BeatX(note.startBeat);
 		float right = BeatX(note.startBeat + note.lengthBeats);
-		return BRect(left + 1.f, top + 2.f, right - 2.f, top + rowH - 2.f);
+		return BRect(left + 1.f, top + 1.f, right - 2.f, top + kKeyH - 1.f);
 	}
 
 	int HighlightPitch() const
@@ -988,15 +1558,49 @@ private:
 		return (buttons & B_SECONDARY_MOUSE_BUTTON) != 0;
 	}
 
-	void SendAdd(const MidiNote& note)
+	bool SendNote(uint32 what, const MidiNote& note, bool withLength)
 	{
-		BMessage message(kMsgAddNote);
+		BMessage message(what);
 		message.AddInt32("track", note.track);
 		message.AddInt32("pitch", note.pitch);
 		message.AddFloat("start", note.startBeat);
-		message.AddFloat("length", note.lengthBeats);
-		message.AddInt32("velocity", note.velocity);
-		fTarget.SendMessage(&message);
+		if (withLength) {
+			message.AddFloat("length", note.lengthBeats);
+			message.AddInt32("velocity", note.velocity);
+		}
+		BMessage reply;
+		if (fTarget.SendMessage(&message, &reply, 30000000, 30000000) != B_OK)
+			return false;
+		bool ok = false;
+		reply.FindBool("ok", &ok);
+		return ok;
+	}
+
+	bool SendAdd(const MidiNote& note)
+	{
+		return SendNote(kMsgAddNote, note, true);
+	}
+
+	bool SendDelete(const MidiNote& note)
+	{
+		return SendNote(kMsgDeleteNote, note, false);
+	}
+
+	bool SendMove(int oldPitch, float oldStart, const MidiNote& note)
+	{
+		BMessage message(kMsgMoveNote);
+		message.AddInt32("track", note.track);
+		message.AddInt32("pitch", oldPitch);
+		message.AddFloat("start", oldStart);
+		message.AddInt32("newPitch", note.pitch);
+		message.AddFloat("newStart", note.startBeat);
+		message.AddFloat("newLength", note.lengthBeats);
+		BMessage reply;
+		if (fTarget.SendMessage(&message, &reply, 30000000, 30000000) != B_OK)
+			return false;
+		bool ok = false;
+		reply.FindBool("ok", &ok);
+		return ok;
 	}
 
 	void ShowNoteMenu(BPoint where)
@@ -1031,8 +1635,11 @@ private:
 	int						fTrack;
 	rgb_color				fColor;
 	int						fBeatsPerBar;
-	float					fBeat0;
-	float					fBeat1;
+	float					fSongEnd;
+	float					fViewBeat;
+	float					fBpm;
+	float					fBeatWidth;
+	float					fPlayhead;
 	int						fPitchLo;
 	int						fPitchHi;
 	std::vector<MidiNote>	fNotes;
@@ -1043,6 +1650,20 @@ private:
 	bool					fCursorSet;
 	MidiNote				fClipboard;
 	bool					fHasClipboard;
+	int						fTopPitch;
+	int						fScrollDrag;
+	int						fScrollGrab;
+	float					fScrollGrabBeat;
+	float					fScrollY;
+	float					fScrollX;
+	BPoint					fPointer;
+	int						fDragNote;
+	BPoint					fDragOrigin;
+	int						fDragPitch;
+	float					fDragBeat;
+	float					fDragLength;
+	float					fGrabBeat;
+	bool					fDragMoved;
 };
 
 
@@ -1652,12 +2273,65 @@ public:
 	MidiWindow(BRect over, BMessenger target, const char* title,
 		RollView* roll)
 		:
-		SetupDialog(center_frame(over, 760, 540), title, target),
-		fRoll(roll)
+		SetupDialog(editor_frame(over), title, target),
+		fRoll(roll),
+		fZoomOut(NULL),
+		fZoomIn(NULL),
+		fZoomLabel(NULL),
+		fClose(NULL)
 	{
+		// Floats over the arrange so playback does not bury the roll.
+		// Escape must not dismiss it while the song is rolling.
+		SetType(B_FLOATING_WINDOW);
+		SetFlags((Flags() & ~(B_NOT_RESIZABLE | B_NOT_ZOOMABLE
+			| B_CLOSE_ON_ESCAPE)) | B_WILL_ACCEPT_FIRST_CLICK);
+		SetSizeLimits(520, 2000, 280, 1400);
 		AddChild(fRoll);
-		add_button(this, BRect(640, 496, 744, 524), "Close", B_QUIT_REQUESTED,
-			false);
+		BMessage* out = new BMessage(kMsgMidiZoom);
+		out->AddInt32("dir", -1);
+		BMessage* in = new BMessage(kMsgMidiZoom);
+		in->AddInt32("dir", 1);
+		fZoomOut = new BButton(BRect(0, 0, 36, 28), "zoom-out", "-", out);
+		fZoomIn = new BButton(BRect(0, 0, 36, 28), "zoom-in", "+", in);
+		fZoomLabel = new BStringView(BRect(0, 0, 88, 28), "bars", "bars");
+		AddChild(fZoomOut);
+		AddChild(fZoomIn);
+		AddChild(fZoomLabel);
+		fZoomLabel->SetFontSize(12);
+		fClose = add_button(this, BRect(0, 0, 104, 28), "Close",
+			B_QUIT_REQUESTED, false);
+		Layout(Bounds().Width(), Bounds().Height());
+		UpdateZoomLabel();
+	}
+
+	void FrameResized(float width, float height)
+	{
+		Layout(width, height);
+		UpdateZoomLabel();
+	}
+
+	void MessageReceived(BMessage* message)
+	{
+		if (message->what == kMsgMidiHead && fRoll != NULL) {
+			float beat = 0.f;
+			bool follow = false;
+			message->FindFloat("beat", &beat);
+			message->FindBool("follow", &follow);
+			fRoll->SetPlayhead(beat, follow);
+			return;
+		}
+		if (message->what == kMsgMidiZoom && fRoll != NULL) {
+			int32 dir = 1;
+			message->FindInt32("dir", &dir);
+			fRoll->ZoomBy(dir > 0 ? 1 : -1);
+			UpdateZoomLabel();
+			return;
+		}
+		if (message->what == kMsgMidiBars) {
+			UpdateZoomLabel();
+			return;
+		}
+		BWindow::MessageReceived(message);
 	}
 
 	void DispatchMessage(BMessage* message, BHandler* handler)
@@ -1680,18 +2354,113 @@ public:
 					fRoll->PasteNotes();
 					return;
 				}
+				if (key == '+' || key == '=') {
+					fRoll->ZoomBy(1);
+					UpdateZoomLabel();
+					return;
+				}
+				if (key == '-' || key == '_') {
+					fRoll->ZoomBy(-1);
+					UpdateZoomLabel();
+					return;
+				}
 			}
-			if (bytes != NULL && (modifiers & B_COMMAND_KEY) == 0
-				&& (bytes[0] == B_DELETE || bytes[0] == B_BACKSPACE)) {
-				fRoll->DeleteSelected();
-				return;
+			if (bytes != NULL && (modifiers & B_COMMAND_KEY) == 0) {
+				unsigned char key = (unsigned char)bytes[0];
+				if (key == B_SPACE) {
+					BMessage play(kMsgPlay);
+					fTarget.SendMessage(&play);
+					return;
+				}
+				if (key == '+' || key == '=') {
+					fRoll->ZoomBy(1);
+					UpdateZoomLabel();
+					return;
+				}
+				if (key == '-' || key == '_') {
+					fRoll->ZoomBy(-1);
+					UpdateZoomLabel();
+					return;
+				}
+				if (key == B_LEFT_ARROW) {
+					fRoll->NudgeSelected(-fRoll->SnapStep(), 0);
+					return;
+				}
+				if (key == B_RIGHT_ARROW) {
+					fRoll->NudgeSelected(fRoll->SnapStep(), 0);
+					return;
+				}
+				if (key == B_UP_ARROW) {
+					fRoll->NudgeSelected(0, 1);
+					return;
+				}
+				if (key == B_DOWN_ARROW) {
+					fRoll->NudgeSelected(0, -1);
+					return;
+				}
+				if (key == B_DELETE || key == B_BACKSPACE) {
+					fRoll->DeleteSelected();
+					return;
+				}
 			}
 		}
 		BWindow::DispatchMessage(message, handler);
 	}
 
 private:
-	RollView*	fRoll;
+	static BRect editor_frame(BRect over)
+	{
+		// Sit below the transport so play stays visible while the roll is up.
+		BRect frame = center_frame(over, 760, 520);
+		frame.OffsetBy(0, 48.f);
+		if (frame.bottom > 748.f)
+			frame.OffsetBy(0, 748.f - frame.bottom);
+		if (frame.top < 24.f)
+			frame.OffsetBy(0, 24.f - frame.top);
+		return frame;
+	}
+
+	void UpdateZoomLabel()
+	{
+		if (fZoomLabel == NULL || fRoll == NULL)
+			return;
+		char text[32];
+		fRoll->ZoomText(text, sizeof(text));
+		fZoomLabel->SetText(text);
+	}
+
+	void Layout(float width, float height)
+	{
+		const float buttonH = 28.f;
+		if (fZoomOut != NULL)
+			fZoomOut->MoveTo(8.f, height - 8.f - buttonH);
+		if (fZoomIn != NULL)
+			fZoomIn->MoveTo(48.f, height - 8.f - buttonH);
+		if (fZoomLabel != NULL) {
+			fZoomLabel->MoveTo(92.f, height - 8.f - buttonH + 4.f);
+			fZoomLabel->ResizeTo(96.f, 20.f);
+		}
+		if (fClose != NULL) {
+			fClose->MoveTo(width - 8.f - 104.f, height - 8.f - buttonH);
+			fClose->ResizeTo(104.f, buttonH);
+		}
+		if (fRoll != NULL) {
+			float rollW = width - 16.f;
+			float rollH = height - buttonH - 24.f;
+			if (rollW < 80.f)
+				rollW = 80.f;
+			if (rollH < 40.f)
+				rollH = 40.f;
+			fRoll->MoveTo(8, 8);
+			fRoll->ResizeTo(rollW, rollH);
+		}
+	}
+
+	RollView*		fRoll;
+	BButton*		fZoomOut;
+	BButton*		fZoomIn;
+	BStringView*	fZoomLabel;
+	BButton*		fClose;
 };
 
 
@@ -1714,40 +2483,40 @@ show_song_setup(BMessenger target, BRect over, const Song& song)
 
 
 BWindow*
-show_midi_editor(BMessenger target, BRect over, const Song& song, int track)
+show_midi_editor(BMessenger target, BRect over, const Song& song, int track,
+	float beatWidth, float viewBeat, float playhead)
 {
 	if (track < 0 || track >= (int)song.tracks.size())
 		return NULL;
 	std::vector<MidiNote> notes;
-	float beat0 = 48.f;
-	float beat1 = 80.f;
-	bool any = false;
+	int per = song.beatsPerBar > 0 ? song.beatsPerBar : 4;
+	float field = song.SongBeats();
 	for (size_t i = 0; i < song.notes.size(); i++) {
 		if (song.notes[i].track != track)
 			continue;
 		notes.push_back(song.notes[i]);
 		float end = song.notes[i].startBeat + song.notes[i].lengthBeats;
-		if (!any || song.notes[i].startBeat < beat0)
-			beat0 = song.notes[i].startBeat;
-		if (!any || end > beat1)
-			beat1 = end;
-		any = true;
+		if (end > field)
+			field = end;
 	}
-	if (!any) {
-		beat0 = 48.f;
-		beat1 = 80.f;
-	}
-	beat0 = floorf(beat0);
-	beat1 = ceilf(beat1) + 1.f;
-	if (song.beatsPerBar > 0)
-		beat0 = floorf(beat0 / song.beatsPerBar) * song.beatsPerBar;
-	if (beat1 < beat0 + 16.f)
-		beat1 = beat0 + 16.f;
+	float bars = ceilf(field / (float)per);
+	if (bars < 1.f)
+		bars = 1.f;
+	field = bars * (float)per;
+	if (beatWidth < 4.f)
+		beatWidth = 16.f;
+	if (viewBeat < 0.f)
+		viewBeat = 0.f;
+	fprintf(stderr,
+		"ui: midi field %.0f beats %.0f bpm %d/%d view %.1f width %.1f\n",
+		field, song.bpm, per, song.beatUnit > 0 ? song.beatUnit : 4,
+		viewBeat, beatWidth);
 
 	BString title(song.tracks[track].name);
 	title << " - MIDI";
-	RollView* roll = new RollView(BRect(8, 8, 744, 480), target, track,
-		song.tracks[track].color, song.beatsPerBar, beat0, beat1, notes);
+	RollView* roll = new RollView(BRect(8, 8, 744, 460), target, track,
+		song.tracks[track].color, per, field, song.bpm, beatWidth, viewBeat,
+		playhead, notes);
 	BWindow* window = new MidiWindow(over, target, title.String(), roll);
 	window->Show();
 	return window;

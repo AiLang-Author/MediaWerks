@@ -56,6 +56,10 @@ enum {
 	kMsgIoDefault		= 'iodf',
 	kMsgAddNote			= 'adnt',
 	kMsgDeleteNote		= 'dlnt',
+	kMsgMoveNote		= 'mvnt',
+	kMsgMidiHead		= 'phdl',
+	kMsgMidiZoom		= 'mzom',
+	kMsgMidiBars		= 'zlab',
 	kMsgDialogClosed	= 'dcls',
 	// Unwired Ardour action. The "action" string is the Ardour action name.
 	kMsgMenuAction		= 'mact',

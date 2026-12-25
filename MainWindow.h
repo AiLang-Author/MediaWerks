@@ -113,6 +113,7 @@ private:
 			void				LoadArrangement(bool keep = false);
 			void				ReloadKept();
 			void				InvalidatePlayhead(float fromBeat, float toBeat);
+			void				NotifyMidiHead(bool follow);
 			void				OpenSession(const char* name, const char* folder);
 			void				ShowOpenPanel();
 			void				ShowImportPanel();
@@ -159,6 +160,7 @@ private:
 			BWindow*			fSongDialog;
 			BWindow*			fOptionsDialog;
 			BWindow*			fMidiDialog;
+			int					fMidiTrack;
 			BWindow*			fConnectionDialog;
 			bool				fHasClipboard;
 			Clip				fClipboard;

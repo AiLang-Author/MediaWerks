@@ -29,6 +29,7 @@ private:
 			float				XToBeat(float x) const;
 			void				DrawClip(const Clip& clip, int index);
 			void				DrawWave(const Clip& clip, BRect body);
+			void				DrawMidiNotes(const Clip& clip, BRect body);
 			void				PaintArrange();
 			bool				PrepareBuffer(BRect bounds);
 
