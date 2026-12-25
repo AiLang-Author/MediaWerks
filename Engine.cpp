@@ -1344,6 +1344,19 @@ reset_bound_inserts()
 	gInserts.clear();
 }
 
+void
+drop_bound_inserts(const char* track)
+{
+	if (track == NULL)
+		return;
+	for (size_t i = 0; i < gInserts.size();) {
+		if (gInserts[i].track == track)
+			gInserts.erase(gInserts.begin() + (long)i);
+		else
+			i++;
+	}
+}
+
 bool
 path_has(const std::string& have, const char* want)
 {
@@ -4513,6 +4526,122 @@ engine_add_foldback(const char* name, int channels, int count, int position,
 	}
 }
 
+static bool
+track_holds_audio(const std::shared_ptr<ARDOUR::Track>& track)
+{
+	if (!track)
+		return false;
+	std::shared_ptr<ARDOUR::Playlist> playlist = track->playlist();
+	if (!playlist)
+		return false;
+	if (playlist->data_type() == ARDOUR::DataType::MIDI)
+		return false;
+	std::shared_ptr<ARDOUR::RegionList> listed = playlist->region_list();
+	if (!listed)
+		return false;
+	for (auto const& region : *listed) {
+		if (region && region->length().samples() > 0)
+			return true;
+	}
+	return false;
+}
+
+static void
+restore_audio_track(ARDOUR::Session* session, const std::string& name,
+	int channels, ARDOUR::PresentationInfo::order_t order)
+{
+	if (session == NULL || name.empty())
+		return;
+	try {
+		Temporal::TempoMap::fetch();
+		std::shared_ptr<ARDOUR::RouteGroup> group;
+		session->new_audio_track(channels, channels, group, 1, name, order,
+			ARDOUR::Normal, false, false);
+		fprintf(stderr, "engine: midi track restored %s\n", name.c_str());
+	} catch (...) {
+		fprintf(stderr, "engine: midi track restore failed %s\n", name.c_str());
+	}
+}
+
+int
+engine_ensure_midi_track(const char* name)
+{
+	if (name == NULL || name[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: midi refused\n");
+		return 0;
+	}
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: midi refused %s\n", name);
+		return 0;
+	}
+	bool removed = false;
+	int channels = 2;
+	ARDOUR::PresentationInfo::order_t order = 0;
+	std::string kept;
+	try {
+		std::shared_ptr<ARDOUR::Route> route = route_named(session, name);
+		std::shared_ptr<ARDOUR::Track> asTrack
+			= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+		if (!route || !asTrack) {
+			fprintf(stderr, "engine: midi refused %s\n", name);
+			return 0;
+		}
+		if (route->data_type() == ARDOUR::DataType::MIDI
+			|| std::dynamic_pointer_cast<ARDOUR::MidiTrack>(route))
+			return 1;
+		if (track_holds_audio(asTrack)) {
+			fprintf(stderr, "engine: midi refused %s, audio\n", name);
+			return 0;
+		}
+		channels = (int)route->n_outputs().n_audio();
+		if (channels < 1)
+			channels = 2;
+		if (channels > 2)
+			channels = 2;
+		order = route->presentation_info().order();
+		kept = route->name();
+		drop_bound_inserts(kept.c_str());
+		session->remove_route(route);
+		removed = true;
+		route.reset();
+		asTrack.reset();
+		Temporal::TempoMap::fetch();
+		std::shared_ptr<ARDOUR::RouteGroup> group;
+		std::shared_ptr<ARDOUR::PluginInfo> plug;
+		std::list<std::shared_ptr<ARDOUR::MidiTrack> > made
+			= session->new_midi_track(
+				ARDOUR::ChanCount(ARDOUR::DataType::MIDI, 1),
+				ARDOUR::ChanCount(ARDOUR::DataType::MIDI, 1),
+				true, plug, NULL, group, 1, kept, order,
+				ARDOUR::Normal, false);
+		if (made.empty() || !made.front()) {
+			fprintf(stderr, "engine: midi track failed %s\n", kept.c_str());
+			restore_audio_track(session, kept, channels, order);
+			collect_arrangement(session, gRate);
+			return 0;
+		}
+		fprintf(stderr, "engine: midi track %s\n", made.front()->name().c_str());
+		collect_arrangement(session, gRate);
+		return 2;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: midi failed %s\n", error.what());
+		if (removed)
+			restore_audio_track(session, kept, channels, order);
+		if (session != NULL)
+			collect_arrangement(session, gRate);
+		return 0;
+	} catch (...) {
+		fprintf(stderr, "engine: midi failed\n");
+		if (removed)
+			restore_audio_track(session, kept, channels, order);
+		if (session != NULL)
+			collect_arrangement(session, gRate);
+		return 0;
+	}
+}
+
 static std::shared_ptr<ARDOUR::MidiRegion>
 midi_region_named(ARDOUR::Session* session, const char* track, double cover,
 	std::string* trackName)
@@ -4549,6 +4678,8 @@ engine_add_midi_note(const char* track, int pitch, float start, float length,
 	ensure_pool();
 	ARDOUR::Session* session = ready_session();
 	if (session == NULL)
+		return false;
+	if (engine_ensure_midi_track(track) == 0)
 		return false;
 	try {
 		std::shared_ptr<ARDOUR::MidiRegion> region = midi_region_named(session,
@@ -4622,6 +4753,87 @@ engine_delete_midi_note(const char* track, int pitch, float start)
 		delete cmd;
 		collect_arrangement(session, gRate);
 		fprintf(stderr, "engine: midi delete %s %d %.2f\n", track, pitch, start);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: midi failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: midi failed\n");
+		return false;
+	}
+}
+
+bool
+engine_move_midi_note(const char* track, int pitch, float start,
+	int newPitch, float newStart, float newLength)
+{
+	if (!engine_ok() || track == NULL)
+		return false;
+	if (pitch < 0 || pitch > 127 || newPitch < 0 || newPitch > 127)
+		return false;
+	if (newLength < 0.05f)
+		newLength = 0.05f;
+	if (start < 0.f)
+		start = 0.f;
+	if (newStart < 0.f)
+		newStart = 0.f;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL)
+		return false;
+	try {
+		std::shared_ptr<ARDOUR::MidiRegion> region = midi_region_named(session,
+			track, newStart + newLength + 1.f, NULL);
+		std::shared_ptr<ARDOUR::MidiModel> model = region ? region->model()
+			: std::shared_ptr<ARDOUR::MidiModel>();
+		if (!model)
+			return false;
+		double pos = Temporal::DoubleableBeats(region->position().beats()).to_double();
+		double origin = Temporal::DoubleableBeats(region->start().beats()).to_double();
+		typedef Evoral::Sequence<Temporal::Beats>::NotePtr NotePtr;
+		NotePtr hit;
+		for (auto const& note : model->notes()) {
+			if (!note || note->note() != pitch)
+				continue;
+			double at = pos + (Temporal::DoubleableBeats(note->time()).to_double() - origin);
+			if (fabs(at - start) < 0.05) {
+				hit = note;
+				break;
+			}
+		}
+		if (!hit)
+			return false;
+		double at = origin + ((double)newStart - pos);
+		if (at < 0)
+			at = 0;
+		double oldAt = Temporal::DoubleableBeats(hit->time()).to_double();
+		double oldLen = Temporal::DoubleableBeats(hit->length()).to_double();
+		ARDOUR::MidiModel::NoteDiffCommand* cmd = model->new_note_diff_command("move");
+		bool changed = false;
+		if (newPitch != (int)hit->note()) {
+			cmd->change(hit, ARDOUR::MidiModel::NoteDiffCommand::NoteNumber,
+				(uint8_t)newPitch);
+			changed = true;
+		}
+		if (fabs(at - oldAt) > 0.001) {
+			cmd->change(hit, ARDOUR::MidiModel::NoteDiffCommand::StartTime,
+				Temporal::Beats::from_double(at));
+			changed = true;
+		}
+		if (fabs((double)newLength - oldLen) > 0.001) {
+			cmd->change(hit, ARDOUR::MidiModel::NoteDiffCommand::Length,
+				Temporal::Beats::from_double(newLength));
+			changed = true;
+		}
+		if (!changed) {
+			delete cmd;
+			return true;
+		}
+		model->apply_diff_command_only(cmd);
+		delete cmd;
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: midi move %s %d %.2f -> %d %.2f %.2f\n",
+			track, pitch, start, newPitch, newStart, newLength);
 		return true;
 	} catch (const std::exception& error) {
 		fprintf(stderr, "engine: midi failed %s\n", error.what());
