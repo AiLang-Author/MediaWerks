@@ -345,7 +345,7 @@ bool engine_add_foldback(const char* name, int channels, int count,
 // the route is missing, is a bus, or still holds audio.
 int engine_ensure_midi_track(const char* name);
 bool engine_add_midi_note(const char* track, int pitch, float start,
-	float length, int velocity);
+	float length, int velocity, int channel = 0);
 bool engine_delete_midi_note(const char* track, int pitch, float start);
 // Moves the note that starts at start. Pitch, start, and length can all change.
 bool engine_move_midi_note(const char* track, int pitch, float start,
@@ -356,6 +356,38 @@ bool engine_set_midi_velocity(const char* track, int pitch, float start,
 // op 0 transpose by amount semitones, 1 quantize to beats, 2 legato,
 // 3 remove overlap on the same pitch.
 bool engine_edit_midi(const char* track, int op, float amount);
+// A program change on channel 0. bank is 0. The beat is on the timeline.
+bool engine_midi_patch(const char* track, float beat, int program);
+// Reflect note start times inside the region. One command, so the swap is atomic.
+bool engine_midi_transform(const char* track);
+// A new MIDI source for the region, so later edits do not change the original.
+bool engine_midi_unlink(const char* track);
+// One channel stays on the region. Each other channel becomes its own region.
+// A single channel is a no-op. This does not write the session file.
+bool engine_midi_deinterlace(const char* track);
+bool engine_rename_region(const char* id, const char* name);
+// on 1 groups every region on the track. on 0 clears that group.
+bool engine_group_regions(const char* track, int on);
+// Move the region so its sync point meets the beat. No sync point uses the start.
+bool engine_align_sync(const char* id, double beat);
+// Fade in and out, about a quarter beat, and turn both fades on.
+bool engine_set_fades(const char* id, double beats);
+// Split at the first interior onsets. The count is capped.
+bool engine_split_transients(const char* id);
+// Replace one stereo region with a left and a right region at the same time.
+bool engine_make_mono(const char* id);
+// The next onset on that region's playlist. False when there is none.
+bool engine_tab_transient(const char* id, double fromBeat, int direction,
+	double* outBeat);
+bool engine_place_transient(const char* id, double beat);
+// which 0 moves the session start to the beat. which 1 moves the end.
+// The session file is not written.
+bool engine_session_mark(int which, double beat);
+// Counts only. Nothing is deleted.
+bool engine_report_sources();
+bool engine_report_regions();
+bool engine_report_wastebasket();
+bool engine_rebuild_peaks(const char* id);
 
 bool engine_auto_add(const char* track, int kind, float beat, float value,
 	int slot = 0, int param = 0);

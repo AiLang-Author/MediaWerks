@@ -752,11 +752,82 @@ selected_track_name(const Song& song)
 	return song.tracks[(size_t)song.selectedTrack].name.String();
 }
 
+static void
+select_track_index(Song& song, int index)
+{
+	if (index < 0 || index >= (int)song.tracks.size())
+		return;
+	song.selectedTrack = index;
+	song.selectedClip = -1;
+	for (int clip = 0; clip < (int)song.clips.size(); clip++) {
+		if (song.clips[(size_t)clip].track != index)
+			continue;
+		song.selectedClip = clip;
+		break;
+	}
+}
+
+static void
+select_message_track(Song& song, BMessage* message)
+{
+	if (message == NULL)
+		return;
+	int32 index = -1;
+	if (message->FindInt32("track", &index) == B_OK) {
+		select_track_index(song, (int)index);
+		return;
+	}
+	const char* name = message->FindString("track");
+	if (name == NULL || name[0] == '\0')
+		return;
+	for (int i = 0; i < (int)song.tracks.size(); i++) {
+		if (song.tracks[(size_t)i].name != name)
+			continue;
+		select_track_index(song, i);
+		return;
+	}
+}
+
+static void
+set_clock_mode(Song& song, const char* mode)
+{
+	if (mode == NULL)
+		return;
+	if (strcmp(mode, "bbt") == 0)
+		song.clockMode = 1;
+	else if (strcmp(mode, "samples") == 0)
+		song.clockMode = 2;
+	else if (strcmp(mode, "timecode") == 0)
+		song.clockMode = 3;
+	else
+		song.clockMode = 0;
+	fprintf(stderr, "ui: clock %s\n", mode);
+}
+
 void
-MainWindow::HandleMenuAction(const char* action)
+MainWindow::HandleMenuAction(const char* action, BMessage* message)
 {
 	if (action == NULL)
 		return;
+	if (message == NULL)
+		message = CurrentMessage();
+	select_message_track(fSong, message);
+	if (message != NULL) {
+		const char* track = message->FindString("track");
+		int32 trackIndex = -1;
+		bool haveIndex = message->FindInt32("track", &trackIndex) == B_OK;
+		const char* given = message->FindString("name");
+		float beat = -1.f;
+		bool haveBeat = message->FindFloat("beat", &beat) == B_OK;
+		if ((track != NULL && track[0] != '\0') || haveIndex
+			|| (given != NULL && given[0] != '\0') || haveBeat) {
+			fprintf(stderr,
+				"ui: mact %s track [%s] index %d name [%s] beat %.2f\n",
+				action, track != NULL ? track : "",
+				haveIndex ? (int)trackIndex : -1,
+				given != NULL ? given : "", haveBeat ? beat : -1.f);
+		}
+	}
 	if (strcmp(action, "toggle-session-options-editor") == 0) {
 		fprintf(stderr, "ui: properties\n");
 		PostMessage(kMsgProperties);
@@ -1574,9 +1645,8 @@ MainWindow::HandleMenuAction(const char* action)
 	}
 	if (strcmp(action, "editor-paste") == 0) {
 		float beat = -1.f;
-		BMessage* current = CurrentMessage();
-		if (current != NULL)
-			current->FindFloat("beat", &beat);
+		if (message != NULL)
+			message->FindFloat("beat", &beat);
 		PasteClipboard(beat);
 		return;
 	}
@@ -1677,6 +1747,171 @@ MainWindow::HandleMenuAction(const char* action)
 	}
 	if (strcmp(action, "panic") == 0) {
 		engine_midi_panic();
+		return;
+	}
+	if (strcmp(action, "auto-shape-line") == 0
+		|| strcmp(action, "auto-shape-parabola") == 0
+		|| strcmp(action, "auto-shape-sine") == 0
+		|| strcmp(action, "auto-shape-bend") == 0) {
+		int shape = 1;
+		if (strcmp(action, "auto-shape-parabola") == 0)
+			shape = 2;
+		else if (strcmp(action, "auto-shape-sine") == 0)
+			shape = 3;
+		else if (strcmp(action, "auto-shape-bend") == 0)
+			shape = 4;
+		float beat = fSong.playhead;
+		if (message != NULL)
+			message->FindFloat("beat", &beat);
+		BakeAutoShape(shape, beat);
+		return;
+	}
+	if (strcmp(action, "insert-patch-change") == 0
+		|| strcmp(action, "transform-region") == 0
+		|| strcmp(action, "fork-region") == 0
+		|| strcmp(action, "fork-regions-from-unselected") == 0
+		|| strcmp(action, "deinterlace-midi") == 0) {
+		const char* name = selected_track_name(fSong);
+		if (name == NULL)
+			return;
+		bool ok = false;
+		if (strcmp(action, "insert-patch-change") == 0) {
+			int program = 1;
+			float beat = fSong.playhead;
+			if (message != NULL) {
+				int32 program32 = program;
+				if (message->FindInt32("program", &program32) == B_OK)
+					program = (int)program32;
+				message->FindFloat("beat", &beat);
+			}
+			ok = engine_midi_patch(name, beat, program);
+		} else if (strcmp(action, "transform-region") == 0)
+			ok = engine_midi_transform(name);
+		else if (strcmp(action, "deinterlace-midi") == 0)
+			ok = engine_midi_deinterlace(name);
+		else
+			ok = engine_midi_unlink(name);
+		if (ok)
+			ReloadKept();
+		return;
+	}
+	if (strncmp(action, "primary-clock-", 14) == 0
+		|| strncmp(action, "secondary-clock-", 16) == 0) {
+		const char* mode = action + (strncmp(action, "primary-clock-", 14) == 0
+			? 14 : 16);
+		set_clock_mode(fSong, mode);
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "toggle-marker-ruler") == 0) {
+		fSong.showMarkers = !fSong.showMarkers;
+		fprintf(stderr, "ui: markers %s\n", fSong.showMarkers ? "on" : "off");
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "toggle-follow-playhead") == 0) {
+		fSong.followPlayhead = !fSong.followPlayhead;
+		fprintf(stderr, "ui: follow %s\n", fSong.followPlayhead ? "on" : "off");
+		return;
+	}
+	if (strncmp(action, "save-visual-state-", 18) == 0
+		|| strncmp(action, "goto-visual-state-", 18) == 0) {
+		int slot = atoi(action + 18);
+		if (slot < 1 || slot > 12)
+			return;
+		Song::EditorView& view = fSong.views[slot - 1];
+		if (strncmp(action, "save-", 5) == 0) {
+			view.used = true;
+			view.beatWidth = fSong.beatWidth;
+			view.scroll = fScrollX;
+			view.trackHeight = fSong.trackHeight;
+			view.clockMode = fSong.clockMode;
+			fprintf(stderr, "ui: view %d saved\n", slot);
+			return;
+		}
+		if (!view.used) {
+			fprintf(stderr, "ui: view %d empty\n", slot);
+			return;
+		}
+		float width = view.beatWidth;
+		if (width < 4.f)
+			width = 4.f;
+		if (width > 64.f)
+			width = 64.f;
+		fSong.beatWidth = width;
+		fSong.trackHeight = view.trackHeight;
+		fSong.clockMode = view.clockMode;
+		SetScrollX(view.scroll);
+		fprintf(stderr, "ui: view %d\n", slot);
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "set-playhead") == 0) {
+		float beat = fSong.pointerBeat;
+		if (message != NULL)
+			message->FindFloat("beat", &beat);
+		if (beat < 0.f)
+			beat = fSong.cutBeat;
+		SetPlayhead(beat);
+		fprintf(stderr, "ui: playhead %.2f\n", fSong.playhead);
+		return;
+	}
+	if (strcmp(action, "set-session-start-from-playhead") == 0) {
+		engine_session_mark(0, fSong.playhead);
+		return;
+	}
+	if (strcmp(action, "set-session-end-from-playhead") == 0) {
+		engine_session_mark(1, fSong.playhead);
+		return;
+	}
+	if (strcmp(action, "EditMetadata") == 0) {
+		const char* artist = "MediaWerks";
+		const char* album = "Session";
+		const char* genre = "Audio";
+		if (message != NULL) {
+			const char* got = message->FindString("artist");
+			if (got != NULL && got[0] != '\0')
+				artist = got;
+			got = message->FindString("album");
+			if (got != NULL && got[0] != '\0')
+				album = got;
+			got = message->FindString("genre");
+			if (got != NULL && got[0] != '\0')
+				genre = got;
+		}
+		fSong.artist = artist;
+		fSong.album = album;
+		fSong.genre = genre;
+		fprintf(stderr, "ui: metadata %s / %s / %s\n",
+			fSong.artist.String(), fSong.album.String(), fSong.genre.String());
+		return;
+	}
+	if (strcmp(action, "CleanupUnusedSources") == 0) {
+		engine_report_sources();
+		return;
+	}
+	if (strcmp(action, "CleanupUnusedRegions") == 0) {
+		engine_report_regions();
+		return;
+	}
+	if (strcmp(action, "FlushWastebasket") == 0) {
+		engine_report_wastebasket();
+		return;
+	}
+	if (strcmp(action, "CleanupPeakFiles") == 0) {
+		const char* id = NULL;
+		if (fSong.selectedClip >= 0
+			&& fSong.selectedClip < (int)fSong.clips.size())
+			id = fSong.clips[(size_t)fSong.selectedClip].regionId.String();
+		if (id == NULL || id[0] == '\0') {
+			for (size_t i = 0; i < fSong.clips.size(); i++) {
+				if (!fSong.clips[i].audio)
+					continue;
+				id = fSong.clips[i].regionId.String();
+				break;
+			}
+		}
+		engine_rebuild_peaks(id);
 		return;
 	}
 
@@ -1784,6 +2019,65 @@ MainWindow::HandleMenuAction(const char* action)
 		Song before = fSong;
 		if (fSong.MoveClip(index, start))
 			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "align-regions-sync") == 0
+		|| strcmp(action, "align-regions-sync-relative") == 0) {
+		float at = fSong.playhead;
+		if (strcmp(action, "align-regions-sync-relative") == 0)
+			at = fSong.cutBeat;
+		if (engine_align_sync(fSong.clips[(size_t)index].regionId.String(), at))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "rename-region") == 0) {
+		const char* name = "Region";
+		if (message != NULL) {
+			const char* got = message->FindString("name");
+			if (got != NULL && got[0] != '\0')
+				name = got;
+		}
+		if (engine_rename_region(fSong.clips[(size_t)index].regionId.String(), name))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "group-selected-regions") == 0
+		|| strcmp(action, "ungroup-selected-regions") == 0) {
+		int on = strcmp(action, "group-selected-regions") == 0 ? 1 : 0;
+		if (engine_group_regions(trackName, on))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "set-fade-in-length") == 0
+		|| strcmp(action, "set-fade-out-length") == 0) {
+		if (engine_set_fades(fSong.clips[(size_t)index].regionId.String(), 0.25))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "split-region-at-transients") == 0) {
+		if (engine_split_transients(fSong.clips[(size_t)index].regionId.String()))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "split-multichannel-region") == 0) {
+		if (engine_make_mono(fSong.clips[(size_t)index].regionId.String()))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "place-transient") == 0) {
+		if (engine_place_transient(fSong.clips[(size_t)index].regionId.String(),
+			fSong.playhead))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "tab-to-transient-forwards") == 0
+		|| strcmp(action, "tab-to-transient-backwards") == 0) {
+		int direction = strcmp(action, "tab-to-transient-forwards") == 0 ? 1 : -1;
+		double beat = 0;
+		if (!engine_tab_transient(fSong.clips[(size_t)index].regionId.String(),
+			fSong.playhead, direction, &beat))
+			return;
+		SetPlayhead((float)beat);
 		return;
 	}
 	if (strcmp(action, "combine-regions") == 0) {
@@ -3104,7 +3398,7 @@ MainWindow::MessageReceived(BMessage* message)
 				else if (fSong.playhead > fSong.SongBeats() + 8)
 					fSong.playhead = 0;
 			}
-			if (fArrange != NULL) {
+			if (fArrange != NULL && fSong.followPlayhead) {
 				float head = fSong.playhead * fSong.beatWidth;
 				float viewW = fArrange->Bounds().Width();
 				float target = fScrollX;
@@ -3808,9 +4102,11 @@ MainWindow::MessageReceived(BMessage* message)
 			float start = 0;
 			float length = 1;
 			bool ok = false;
+			int32 channel = 0;
 			message->FindInt32("track", &track);
 			message->FindInt32("pitch", &pitch);
 			message->FindInt32("velocity", &velocity);
+			message->FindInt32("channel", &channel);
 			message->FindFloat("start", &start);
 			message->FindFloat("length", &length);
 			if (track >= 0 && track < (int)fSong.tracks.size()
@@ -3822,7 +4118,7 @@ MainWindow::MessageReceived(BMessage* message)
 				ok = engine_add_midi_note(
 					fSong.tracks[(size_t)track].name.String(),
 					(int)pitch, start, length,
-					clamp_int((int)velocity, 1, 127));
+					clamp_int((int)velocity, 1, 127), (int)channel);
 				if (ok) {
 					float scroll = fScrollX;
 					ReloadKept();
@@ -3961,7 +4257,7 @@ MainWindow::MessageReceived(BMessage* message)
 			Cut();
 			break;
 		case kMsgMenuAction:
-			HandleMenuAction(message->FindString("action"));
+			HandleMenuAction(message->FindString("action"), message);
 			break;
 		case kMsgDeleteClip:
 			DeleteSelectedClip();
@@ -5263,6 +5559,75 @@ MainWindow::AddPlacedClip(int track, float beat, const EnginePlacement& placed)
 	fSong.clips.push_back(clip);
 	fSong.selectedTrack = track;
 	fSong.selectedClip = (int)fSong.clips.size() - 1;
+}
+
+void
+MainWindow::BakeAutoShape(int shape, float start)
+{
+	int track = fSong.selectedTrack;
+	if (track < 0 || track >= (int)fSong.tracks.size())
+		return;
+	if (shape < 1 || shape > 4)
+		shape = 1;
+	if (start < 0.f)
+		start = fSong.playhead < 0.f ? 0.f : fSong.playhead;
+	const float span = 4.f;
+	fSong.showAuto = true;
+	fSong.autoShape = shape;
+	AutoLane lane;
+	lane.kind = 0;
+	fSong.RevealLane(track, lane);
+	PushUndo();
+	for (int i = (int)fSong.autos.size() - 1; i >= 0; i--) {
+		const AutoPoint& point = fSong.autos[(size_t)i];
+		if (point.track != track || point.kind != 0)
+			continue;
+		if (point.beat + 0.001f < start || point.beat - 0.001f > start + span)
+			continue;
+		fSong.autos.erase(fSong.autos.begin() + i);
+	}
+	const char* label = "line";
+	int count = 0;
+	if (shape == 4) {
+		label = "bend";
+		float beats[3] = { start, start + span * 0.5f, start + span };
+		float values[3] = { 0.40f, 0.88f, 0.40f };
+		for (int i = 0; i < 3; i++) {
+			AutoPoint point;
+			point.track = track;
+			point.kind = 0;
+			point.beat = beats[i];
+			point.value = values[i];
+			fSong.autos.push_back(point);
+			count++;
+		}
+	} else {
+		const int steps = 9;
+		for (int i = 0; i < steps; i++) {
+			float t = (float)i / (float)(steps - 1);
+			float value = 0.2f + 0.7f * t;
+			if (shape == 2) {
+				label = "parabola";
+				value = 4.f * t * (1.f - t);
+			} else if (shape == 3) {
+				label = "sine";
+				value = 0.5f + 0.35f * sinf(6.2831853f * t);
+			}
+			if (value < 0.f)
+				value = 0.f;
+			if (value > 1.f)
+				value = 1.f;
+			AutoPoint point;
+			point.track = track;
+			point.kind = 0;
+			point.beat = start + span * t;
+			point.value = value;
+			fSong.autos.push_back(point);
+			count++;
+		}
+	}
+	fprintf(stderr, "ui: auto shape %s %d\n", label, count);
+	CommitEdit();
 }
 
 void

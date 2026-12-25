@@ -396,6 +396,26 @@ public:
 	// Automation lanes under each arrange track. The header picks Volume,
 	// Pan, or a plugin knob. A second lane can stack under the first.
 	bool		showAuto;
+	// 0 is freehand paint. 1 line, 2 parabola, 3 sine, 4 bend.
+	int			autoShape;
+	// 0 min:sec, 1 bars, 2 samples, 3 timecode at 30 fps.
+	int			clockMode;
+	bool		showMarkers;
+	bool		followPlayhead;
+	// Last arrange beat under the pointer. -1 until the mouse moves.
+	float		pointerBeat;
+	struct EditorView {
+		bool	used;
+		float	beatWidth;
+		float	scroll;
+		float	trackHeight;
+		int		clockMode;
+
+		EditorView()
+			: used(false), beatWidth(16.f), scroll(0.f), trackHeight(72.f),
+				clockMode(0) {}
+	};
+	EditorView	views[12];
 	bool		beatTime;
 	int			beatUnit;
 	int			lengthBars;
@@ -540,6 +560,8 @@ public:
 	virtual void		CombineClip(int index) = 0;
 	virtual void		AddAutoPoint(int track, float beat, float value,
 							int kind = 0) {}
+	// Samples a line, parabola, sine, or bend into the volume lane.
+	virtual void		BakeAutoShape(int shape, float start) {}
 	virtual void		PaintClip(int track, float beat) {}
 };
 

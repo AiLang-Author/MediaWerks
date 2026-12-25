@@ -10,10 +10,8 @@ Under each arrange track, a volume lane. The blue line is the fader, loud at the
 
 - Pointer: click the line to add a node, drag a node to move it. Time snaps to the grid. Delete or right-click removes the node.
 - Paint: drag in the lane to draw the curve. Points follow the hand and are not snapped to the bar.
-- Two points arm playback. The engine plays straight segments in this dB scale, which is its logarithmic gain curve.
-- The lane header shows Volume and the level at the playhead.
-
-Still later in this lane: line, parabola, and sine draw shapes, and a bend handle between two nodes.
+- Line, parabola, sine, and bend write sampled points on the volume lane. The engine still plays straight segments in this dB scale. A bend is the raised midpoint between the two ends.
+- Two points arm playback. The lane header shows Volume and the level at the playhead.
 
 ## Lane 2 — Pan and plugin lanes (this pass)
 
@@ -21,24 +19,26 @@ Same lane chrome. The header is a menu: Volume, Pan, then each plugin and its kn
 
 ## Lane 3 — MIDI editing (this pass)
 
-Inside the roll: a velocity lane under the keys, more than one selected note, and a marquee. Each bar shows one octave as twelve columns, one pitch each, so a chord does not stack. Click the octave name to step to the next octave that has notes. Dragging moves or trims the whole selection. The lane does not scroll with the keys, and a click on empty grid still plants a note. On the region, Remove Overlap shortens a note that covers the next one on the same pitch. Patch change, transform, unlink, and deinterlace stay later. Quantize, transpose, and legatize already run from the Region menu.
+Inside the roll: a velocity lane under the keys, more than one selected note, and a marquee. Each bar shows one octave as twelve columns, one pitch each, so a chord does not stack. Click the octave name to step to the next octave that has notes. Dragging moves or trims the whole selection. The lane does not scroll with the keys, and a click on empty grid still plants a note. On the region, Remove Overlap shortens a note that covers the next one on the same pitch. Quantize, transpose, and legatize already run from the Region menu.
 
-## Lane 4 — Region finishing
+Patch change writes a program change. Transform reverses note times in one edit. Unlink gives the region its own MIDI source. Deinterlace keeps the lowest channel on the region and puts each other channel on a new region. A one-channel region stays as it is.
 
-Rename, group and ungroup, align to sync, fade length, split at transients, and make mono.
+## Lane 4 — Region finishing (this pass)
 
-## Lane 5 — Transport
+Rename, group and ungroup, align to sync, fade in and out length, split at transients, and make mono. Align start and align end already ran. Align to sync moves the sync point to the playhead. A region with no sync point moves its start instead, and the log says so.
 
-Playhead to mouse, tab to transient, session start and end, follow playhead. Record with preroll, record with count-in, and the roll transitions stay off until a pass is aimed at them. Play with preroll and play-and-return already work.
+## Lane 5 — Transport (this pass)
 
-## Lane 6 — Session housekeeping
+Playhead to mouse, tab to transient, session start and end from the playhead, and follow playhead. Record with preroll, record with count-in, and the roll transitions stay off until a pass is aimed at them. Play with preroll and play-and-return already work.
 
-Unused sources, peak rebuild, wastebasket, and metadata. Mixer-strip import and templates wait until the session folder has a place for them.
+## Lane 6 — Session housekeeping (this pass)
 
-## Lane 7 — View
+Unused sources, unused regions, peak rebuild, and the wastebasket are reports. The counts are logged and the files stay. Peak rebuild rewrites the peak file for the selected audio region. Metadata is the song's artist, album, and genre, kept in memory. Mixer-strip import and templates wait until the session folder has a place for them.
 
-Clock modes, the marker ruler, and saved editor views. The extra windows (meterbridge, big clock, MIDI tracer, help links) stay off this list.
+## Lane 7 — View (this pass)
+
+The transport clock is min:sec, bars, samples, or 30 fps timecode. The marker ruler can hide. Editor views 1 through 12 remember the zoom, the scroll, the track height, and the clock. The extra windows (meterbridge, big clock, MIDI tracer, help links) stay off this list.
 
 ## Lane 8 — Video
 
-Last. Open Video stays the alert. No picture monitor, no export to video, no lock to video, until the lanes above are in use.
+Last. Open Video stays the alert. No picture monitor, no export to video, no lock to video.

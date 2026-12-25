@@ -716,16 +716,18 @@ ArrangeView::PaintArrange()
 		fDraw->SetPenSize(1);
 	}
 
-	for (size_t i = 0; i < song.marks.size(); i++) {
-		float x = BeatToX(song.marks[i].beat);
-		if (x < -40 || x > bounds.Width() + 8)
-			continue;
-		fDraw->SetHighColor(ui_rgb(232, 176, 64));
-		fDraw->FillTriangle(BPoint(x - 4, 18), BPoint(x + 4, 18),
-			BPoint(x, 26));
-		if (song.marks[i].name.Length() > 0) {
-			ui_text(fDraw, BPoint(x + 6, 28), song.marks[i].name.String(),
-				ui_rgb(236, 196, 72), 10);
+	if (song.showMarkers) {
+		for (size_t i = 0; i < song.marks.size(); i++) {
+			float x = BeatToX(song.marks[i].beat);
+			if (x < -40 || x > bounds.Width() + 8)
+				continue;
+			fDraw->SetHighColor(ui_rgb(232, 176, 64));
+			fDraw->FillTriangle(BPoint(x - 4, 18), BPoint(x + 4, 18),
+				BPoint(x, 26));
+			if (song.marks[i].name.Length() > 0) {
+				ui_text(fDraw, BPoint(x + 6, 28), song.marks[i].name.String(),
+					ui_rgb(236, 196, 72), 10);
+			}
 		}
 	}
 
@@ -858,6 +860,10 @@ ArrangeView::MouseDown(BPoint where)
 			return;
 		}
 		if (tool == kToolPaint) {
+			if (song.autoShape > 0) {
+				fStudio->BakeAutoShape(song.autoShape, beat);
+				return;
+			}
 			fStudio->PushUndo();
 			int index = TouchAuto(song, laneTrack, spec, beat, value);
 			drag.kind = kDragAutoDraw;
@@ -1053,6 +1059,11 @@ ArrangeView::MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 {
 	(void)transit;
 	(void)message;
+	Song& song = fStudio->GetSong();
+	float beat = XToBeat(where.x);
+	if (beat < 0.f)
+		beat = 0.f;
+	song.pointerBeat = beat;
 	Drag& drag = fStudio->GetDrag();
 	if (drag.kind == kDragNone)
 		return;
@@ -1168,7 +1179,6 @@ ArrangeView::MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 		drag.moved = true;
 	}
 
-	Song& song = fStudio->GetSong();
 	if (drag.index < 0 || drag.index >= (int)song.clips.size())
 		return;
 	Clip& clip = song.clips[drag.index];
