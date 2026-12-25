@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "FaderScale.h"
 #include "PluginHost.h"
 
 rgb_color
@@ -461,15 +462,352 @@ Song::SnapName() const
 	return "Grid";
 }
 
+float
+Song::AutoLaneHeight() const
+{
+	return showAuto ? 56.f : 0.f;
+}
+
+int
+Song::LaneCount(int track) const
+{
+	if (!showAuto || track < 0 || track >= (int)tracks.size())
+		return 0;
+	int count = (int)tracks[(size_t)track].lanes.size();
+	if (count < 1)
+		count = 1;
+	if (count > 2)
+		count = 2;
+	return count;
+}
+
+float
+Song::TrackExtent(int index) const
+{
+	float extent = trackHeight + (float)LaneCount(index) * AutoLaneHeight();
+	if (extent < 1.f)
+		extent = 1.f;
+	return extent;
+}
+
+float
+Song::TrackTop(int index) const
+{
+	if (index < 0)
+		index = 0;
+	int last = (int)tracks.size();
+	if (index > last)
+		index = last;
+	float y = rulerHeight;
+	for (int i = 0; i < index; i++)
+		y += TrackExtent(i);
+	return y;
+}
+
 int
 Song::TrackAt(float y) const
 {
 	if (y < rulerHeight)
 		return -1;
-	int index = (int)((y - rulerHeight) / trackHeight);
-	if (index < 0 || index >= (int)tracks.size())
+	float cursor = rulerHeight;
+	for (int i = 0; i < (int)tracks.size(); i++) {
+		float next = cursor + TrackExtent(i);
+		if (y < next)
+			return i;
+		cursor = next;
+	}
+	return -1;
+}
+
+AutoLane
+Song::LaneSpec(int track, int lane) const
+{
+	AutoLane spec;
+	if (track < 0 || track >= (int)tracks.size() || lane < 0)
+		return spec;
+	const Track& row = tracks[(size_t)track];
+	if (lane >= (int)row.lanes.size())
+		return spec;
+	return row.lanes[(size_t)lane];
+}
+
+int
+Song::LaneIndex(int track, const AutoLane& lane) const
+{
+	if (track < 0 || track >= (int)tracks.size())
 		return -1;
-	return index;
+	const Track& row = tracks[(size_t)track];
+	if (row.lanes.empty())
+		return lane.kind == 0 ? 0 : -1;
+	int count = (int)row.lanes.size();
+	if (count > 2)
+		count = 2;
+	for (int i = 0; i < count; i++) {
+		if (row.lanes[(size_t)i].Same(lane))
+			return i;
+	}
+	return -1;
+}
+
+bool
+Song::LaneBounds(int track, int lane, float* top, float* bottom) const
+{
+	if (lane < 0 || lane >= LaneCount(track))
+		return false;
+	float y = TrackTop(track) + trackHeight + (float)lane * AutoLaneHeight();
+	if (top != NULL)
+		*top = y;
+	if (bottom != NULL)
+		*bottom = y + AutoLaneHeight() - 1.f;
+	return true;
+}
+
+bool
+Song::AutoLaneAt(float y, int* track, int* lane, float* top, float* bottom) const
+{
+	if (!showAuto || y < rulerHeight)
+		return false;
+	int index = TrackAt(y);
+	if (index < 0)
+		return false;
+	int count = LaneCount(index);
+	for (int i = 0; i < count; i++) {
+		float laneTop = 0;
+		float laneBottom = 0;
+		if (!LaneBounds(index, i, &laneTop, &laneBottom))
+			continue;
+		if (y < laneTop || y > laneBottom)
+			continue;
+		if (track != NULL)
+			*track = index;
+		if (lane != NULL)
+			*lane = i;
+		if (top != NULL)
+			*top = laneTop;
+		if (bottom != NULL)
+			*bottom = laneBottom;
+		return true;
+	}
+	return false;
+}
+
+static float
+manual_value(const Track& track, const AutoLane& lane)
+{
+	if (lane.kind == 1)
+		return track.pan;
+	if (lane.kind == 2) {
+		int slot = lane.slot;
+		int param = lane.param;
+		if (slot < 0 || slot > 3)
+			slot = 0;
+		if (param < 0 || param > 2)
+			param = 0;
+		return track.knob[slot][param];
+	}
+	return track.fader;
+}
+
+float
+Song::ValueAt(int track, const AutoLane& lane, float beat) const
+{
+	if (track < 0 || track >= (int)tracks.size())
+		return lane.kind == 1 ? 0.f : (lane.kind == 0 ? 0.75f : 0.5f);
+	std::vector<const AutoPoint*> points;
+	for (size_t i = 0; i < autos.size(); i++) {
+		const AutoPoint& point = autos[i];
+		if (point.Matches(track, lane))
+			points.push_back(&point);
+	}
+	if (points.empty())
+		return manual_value(tracks[(size_t)track], lane);
+	for (size_t i = 1; i < points.size(); i++) {
+		const AutoPoint* held = points[i];
+		size_t j = i;
+		while (j > 0 && points[j - 1]->beat > held->beat) {
+			points[j] = points[j - 1];
+			j--;
+		}
+		points[j] = held;
+	}
+	if (beat <= points[0]->beat)
+		return points[0]->value;
+	if (beat >= points[points.size() - 1]->beat)
+		return points[points.size() - 1]->value;
+	for (size_t i = 1; i < points.size(); i++) {
+		if (beat > points[i]->beat)
+			continue;
+		float span = points[i]->beat - points[i - 1]->beat;
+		float t = span <= 0.001f ? 0.f : (beat - points[i - 1]->beat) / span;
+		return points[i - 1]->value + t * (points[i]->value - points[i - 1]->value);
+	}
+	return points[points.size() - 1]->value;
+}
+
+float
+Song::VolumeAt(int track, float beat) const
+{
+	AutoLane lane;
+	return ValueAt(track, lane, beat);
+}
+
+const char*
+Song::LaneLabel(int track, const AutoLane& lane, char* buf, int size) const
+{
+	if (buf == NULL || size < 2)
+		return "";
+	if (lane.kind == 1) {
+		snprintf(buf, (size_t)size, "Pan");
+		return buf;
+	}
+	if (lane.kind != 2) {
+		snprintf(buf, (size_t)size, "Volume");
+		return buf;
+	}
+	const char* plug = "Plugin";
+	const char* param = NULL;
+	if (track >= 0 && track < (int)tracks.size()
+		&& lane.slot >= 0 && lane.slot < 4) {
+		const Track& row = tracks[(size_t)track];
+		if (row.insert[lane.slot].Length() > 0)
+			plug = row.insert[lane.slot].String();
+		const Effect* effect = FindEffect(row.insert[lane.slot].String());
+		if (effect != NULL && lane.param >= 0 && lane.param < 8
+			&& effect->paramName[lane.param].Length() > 0)
+			param = effect->paramName[lane.param].String();
+	}
+	if (param != NULL)
+		snprintf(buf, (size_t)size, "%s - %s", plug, param);
+	else
+		snprintf(buf, (size_t)size, "%s", plug);
+	return buf;
+}
+
+static AutoLane
+next_lane(const Song& song, int track)
+{
+	AutoLane volume;
+	AutoLane pan;
+	pan.kind = 1;
+	if (song.LaneIndex(track, volume) < 0)
+		return volume;
+	if (song.LaneIndex(track, pan) < 0)
+		return pan;
+	if (track >= 0 && track < (int)song.tracks.size()) {
+		const Track& row = song.tracks[(size_t)track];
+		for (int slot = 0; slot < 4; slot++) {
+			if (row.insert[slot].Length() == 0)
+				continue;
+			int params = 3;
+			const Effect* effect = song.FindEffect(row.insert[slot].String());
+			if (effect != NULL && effect->paramCount > 0 && effect->paramCount < 3)
+				params = effect->paramCount;
+			for (int param = 0; param < params; param++) {
+				AutoLane spec;
+				spec.kind = 2;
+				spec.slot = slot;
+				spec.param = param;
+				if (song.LaneIndex(track, spec) < 0)
+					return spec;
+			}
+		}
+	}
+	return pan;
+}
+
+void
+Song::SetLane(int track, int lane, const AutoLane& spec)
+{
+	if (track < 0 || track >= (int)tracks.size() || lane < 0 || lane > 1)
+		return;
+	Track& row = tracks[(size_t)track];
+	if (row.lanes.empty())
+		row.lanes.push_back(AutoLane());
+	if (lane >= (int)row.lanes.size())
+		return;
+	for (int i = 0; i < (int)row.lanes.size() && i < 2; i++) {
+		if (i != lane && row.lanes[(size_t)i].Same(spec))
+			return;
+	}
+	row.lanes[(size_t)lane] = spec;
+	fprintf(stderr, "ui: lane %d kind %d slot %d param %d\n",
+		track, spec.kind, spec.slot, spec.param);
+}
+
+void
+Song::AddLane(int track)
+{
+	if (track < 0 || track >= (int)tracks.size())
+		return;
+	Track& row = tracks[(size_t)track];
+	if (row.lanes.empty())
+		row.lanes.push_back(AutoLane());
+	if ((int)row.lanes.size() >= 2)
+		return;
+	AutoLane spec = next_lane(*this, track);
+	row.lanes.push_back(spec);
+	fprintf(stderr, "ui: lane %d add kind %d slot %d param %d\n",
+		track, spec.kind, spec.slot, spec.param);
+}
+
+void
+Song::RemoveLane(int track, int lane)
+{
+	if (track < 0 || track >= (int)tracks.size())
+		return;
+	Track& row = tracks[(size_t)track];
+	if ((int)row.lanes.size() < 2 || lane < 0 || lane >= (int)row.lanes.size())
+		return;
+	row.lanes.erase(row.lanes.begin() + lane);
+	fprintf(stderr, "ui: lane %d remove %d\n", track, lane);
+}
+
+void
+Song::RevealLane(int track, const AutoLane& spec)
+{
+	if (track < 0 || track >= (int)tracks.size())
+		return;
+	showAuto = true;
+	Track& row = tracks[(size_t)track];
+	if (row.lanes.empty())
+		row.lanes.push_back(AutoLane());
+	for (int i = 0; i < (int)row.lanes.size() && i < 2; i++) {
+		if (row.lanes[(size_t)i].Same(spec))
+			return;
+	}
+	if ((int)row.lanes.size() < 2) {
+		row.lanes.push_back(spec);
+		fprintf(stderr, "ui: lane %d show kind %d slot %d param %d\n",
+			track, spec.kind, spec.slot, spec.param);
+		return;
+	}
+	row.lanes[1] = spec;
+	fprintf(stderr, "ui: lane %d show kind %d slot %d param %d\n",
+		track, spec.kind, spec.slot, spec.param);
+}
+
+void
+lane_format(const AutoLane& lane, float value, char* buf, int size)
+{
+	if (buf == NULL || size < 2)
+		return;
+	if (lane.kind == 1) {
+		if (fabsf(value) < 0.02f)
+			snprintf(buf, (size_t)size, "C");
+		else if (value < 0.f)
+			snprintf(buf, (size_t)size, "L %d",
+				(int)(fabsf(value) * 100.f + 0.5f));
+		else
+			snprintf(buf, (size_t)size, "R %d",
+				(int)(value * 100.f + 0.5f));
+		return;
+	}
+	if (lane.kind == 2) {
+		int percent = (int)(lane_clamp(value, 0.f, 1.f) * 100.f + 0.5f);
+		snprintf(buf, (size_t)size, "%d%%", percent);
+		return;
+	}
+	fader_format(value, buf, size);
 }
 
 int

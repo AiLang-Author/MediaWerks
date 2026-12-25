@@ -311,10 +311,12 @@ struct EngineNote {
 };
 
 // One automation point. kind 0 is gain as a fader position, kind 1 is
-// pan (-1..1), kind 2 is the first plugin parameter (0..1).
+// pan (-1..1), kind 2 is plugin knob slot/param (0..1).
 struct EngineAuto {
 	int		track;
 	int		kind;
+	int		slot;
+	int		param;
 	float	beat;
 	float	value;
 };
@@ -348,10 +350,15 @@ bool engine_delete_midi_note(const char* track, int pitch, float start);
 // Moves the note that starts at start. Pitch, start, and length can all change.
 bool engine_move_midi_note(const char* track, int pitch, float start,
 	int new_pitch, float new_start, float new_length);
-// op 0 transpose by amount semitones, 1 quantize to beats, 2 legato.
+// Sets velocity on the note that starts at start. Pitch and time stay put.
+bool engine_set_midi_velocity(const char* track, int pitch, float start,
+	int velocity);
+// op 0 transpose by amount semitones, 1 quantize to beats, 2 legato,
+// 3 remove overlap on the same pitch.
 bool engine_edit_midi(const char* track, int op, float amount);
 
-bool engine_auto_add(const char* track, int kind, float beat, float value);
+bool engine_auto_add(const char* track, int kind, float beat, float value,
+	int slot = 0, int param = 0);
 
 // mode 0 is one mix of every audio track. mode 1 is the same mix under
 // the given name. mode 2 is one file per audio track. The wav lands in
