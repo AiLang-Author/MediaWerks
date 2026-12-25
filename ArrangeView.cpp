@@ -2,7 +2,12 @@
 
 #include <Bitmap.h>
 #include <InterfaceDefs.h>
+#include <MenuItem.h>
+#include <Message.h>
+#include <PopUpMenu.h>
 #include <Window.h>
+
+#include "Commands.h"
 #include <cmath>
 #include <stdio.h>
 #include <vector>
@@ -551,21 +556,96 @@ ArrangeView::PaintArrange()
 		ui_rgb(90, 90, 100));
 }
 
+static void
+show_edit_menu(BView* view, BPoint where, bool hasClip, float beat)
+{
+	if (view == NULL || view->Window() == NULL)
+		return;
+	BPopUpMenu menu("edit", false, false);
+	BMenuItem* cut = new BMenuItem("Cut", NULL, 'X', B_COMMAND_KEY);
+	BMenuItem* copy = new BMenuItem("Copy", NULL, 'C', B_COMMAND_KEY);
+	BMenuItem* paste = new BMenuItem("Paste", NULL, 'V', B_COMMAND_KEY);
+	cut->SetEnabled(hasClip);
+	copy->SetEnabled(hasClip);
+	menu.AddItem(cut);
+	menu.AddItem(copy);
+	menu.AddItem(paste);
+	BMenuItem* chosen = menu.Go(view->ConvertToScreen(where));
+	if (chosen == NULL)
+		return;
+	BMessage message(kMsgMenuAction);
+	if (chosen == cut)
+		message.AddString("action", "editor-cut");
+	else if (chosen == copy)
+		message.AddString("action", "editor-copy");
+	else if (chosen == paste) {
+		message.AddString("action", "editor-paste");
+		message.AddFloat("beat", beat);
+	} else
+		return;
+	view->Window()->PostMessage(&message);
+}
+
 void
 ArrangeView::MouseDown(BPoint where)
 {
 	MakeFocus(true);
-	SetMouseEventMask(B_POINTER_EVENTS);
 	Song& song = fStudio->GetSong();
 	Drag& drag = fStudio->GetDrag();
 
 	if (Scrollbar().Contains(where)) {
+		SetMouseEventMask(B_POINTER_EVENTS);
 		drag.kind = kDragArrangeScroll;
 		drag.grab = fStudio->ScrollX();
 		drag.origin = ConvertToScreen(where);
 		drag.moved = true;
 		return;
 	}
+
+	// Right-click on an automation lane still writes pan (shift: plugin).
+	// Everywhere else it selects the clip under the pointer and offers
+	// cut, copy, and paste. Paste keeps the playhead where it is.
+	if (ui_secondary_click(this)) {
+		int track = song.TrackAt(where.y);
+		float beat = XToBeat(where.x);
+		if (beat < 0)
+			beat = 0;
+		if (song.showAuto && track >= 0 && where.y >= song.rulerHeight
+			&& where.y < Scrollbar().top) {
+			float row = song.rulerHeight + (float)track * song.trackHeight;
+			float lane = row + song.trackHeight - 16.f;
+			if (where.y >= lane && where.y < row + song.trackHeight) {
+				float span = 14.f;
+				float value = 1.f - (where.y - lane) / span;
+				if (value < 0.f)
+					value = 0.f;
+				if (value > 1.f)
+					value = 1.f;
+				int kind = 1;
+				BMessage* current = Window() != NULL
+					? Window()->CurrentMessage() : NULL;
+				int32 modifiers = 0;
+				if (current != NULL)
+					current->FindInt32("modifiers", &modifiers);
+				if ((modifiers & B_SHIFT_KEY) != 0)
+					kind = 2;
+				if (kind == 1)
+					value = value * 2.f - 1.f;
+				song.selectedTrack = track;
+				fStudio->AddAutoPoint(track, song.Snap(beat), value, kind);
+				return;
+			}
+		}
+		int clip = track >= 0 ? song.ClipAt(track, beat) : -1;
+		if (track >= 0)
+			song.selectedTrack = track;
+		song.selectedClip = clip;
+		fStudio->InvalidateArrange();
+		show_edit_menu(this, where, clip >= 0, beat);
+		return;
+	}
+
+	SetMouseEventMask(B_POINTER_EVENTS);
 
 	int track = song.TrackAt(where.y);
 	float beat = XToBeat(where.x);
