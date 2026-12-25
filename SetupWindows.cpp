@@ -13,6 +13,7 @@
 #include <StringView.h>
 #include <TabView.h>
 #include <TextControl.h>
+#include <algorithm>
 #include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
@@ -615,7 +616,14 @@ public:
 		fDragBeat(0.f),
 		fDragLength(1.f),
 		fGrabBeat(0.f),
-		fDragMoved(false)
+		fDragMoved(false),
+		fGrabIndex(-1),
+		fGrabY(0.f),
+		fMarqueeAdd(false),
+		fShowVel(false),
+		fVelOctave(-1),
+		fPendingPitch(60),
+		fPendingBeat(0.f)
 	{
 		// A0 through C8. C3 sits on the bottom of the first view.
 		// Beat 0 is bar 1, same as the arrange. Zoom changes pixels per beat.
@@ -676,22 +684,76 @@ public:
 		}
 		if (where.y < kRuler)
 			return;
+		MakeFocus(true);
+		bool secondary = SecondaryClick();
+		bool shift = ShiftDown();
+
+		// The velocity lane is pinned under the keys. A click there never plants.
+		// The gutter steps to the next octave that has notes.
+		if (InLane(where.y)) {
+			if (where.x < kGutter) {
+				StepVelocityOctave();
+				Invalidate();
+				return;
+			}
+			int hit = VelocityHit(where);
+			if (secondary) {
+				if (hit >= 0) {
+					int bar = BarOf(fNotes[hit].startBeat);
+					int pitch = fNotes[hit].pitch;
+					if (!IsSelected(hit))
+						SelectColumn(bar, pitch);
+					else
+						KeepGroup(hit);
+				}
+				Invalidate();
+				if (hit >= 0 || !fSelection.empty())
+					ShowNoteMenu(where);
+				return;
+			}
+			if (hit < 0)
+				return;
+			int bar = BarOf(fNotes[hit].startBeat);
+			int pitch = fNotes[hit].pitch;
+			if (shift) {
+				ToggleColumn(bar, pitch);
+				Invalidate();
+				return;
+			}
+			int columnCount = 0;
+			int selectedIn = 0;
+			for (int i = 0; i < (int)fNotes.size(); i++) {
+				if (fNotes[i].pitch != pitch || BarOf(fNotes[i].startBeat) != bar)
+					continue;
+				columnCount++;
+				if (IsSelected(i))
+					selectedIn++;
+			}
+			// A stem that is already part of a larger selection drags that
+			// selection. Any other click takes the whole pitch in this bar.
+			if (columnCount > 0 && selectedIn == columnCount
+				&& (int)fSelection.size() > selectedIn)
+				KeepGroup(hit);
+			else
+				SelectColumn(bar, pitch);
+			fDragNote = 5;
+			fDragMoved = false;
+			fShowVel = true;
+			fGrabIndex = hit;
+			fGrabY = where.y;
+			TakeSnap();
+			SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+			Invalidate();
+			return;
+		}
+
 		int pitch = PitchAt(where.y);
 		if (pitch < fPitchLo || pitch > fPitchHi)
 			return;
-		MakeFocus(true);
-		bool secondary = SecondaryClick();
 
-		// The keyboard selects a pitch. It does not plant a note.
+		// The keyboard selects every note of that pitch. It does not plant one.
 		if (where.x < kGutter) {
-			fKeyPitch = pitch;
-			fSelected = -1;
-			for (int i = 0; i < (int)fNotes.size(); i++) {
-				if (fNotes[i].pitch == pitch) {
-					fSelected = i;
-					break;
-				}
-			}
+			SelectPitch(pitch);
 			Invalidate();
 			if (secondary)
 				ShowNoteMenu(where);
@@ -726,17 +788,20 @@ public:
 			}
 		}
 		if (secondary) {
-			if (hit >= 0) {
-				fSelected = hit;
-				fKeyPitch = fNotes[hit].pitch;
-			}
+			if (hit >= 0)
+				KeepGroup(hit);
 			Invalidate();
 			ShowNoteMenu(where);
 			return;
 		}
 		if (hit >= 0) {
-			fSelected = hit;
-			fKeyPitch = fNotes[hit].pitch;
+			// Shift toggles. It does not start a drag.
+			if (shift) {
+				ToggleSelect(hit);
+				Invalidate();
+				return;
+			}
+			KeepGroup(hit);
 			fDragNote = 1;
 			BRect note = NoteRect(fNotes[hit]);
 			if (note.Width() > 14.f && where.x >= note.right - 6.f)
@@ -747,88 +812,89 @@ public:
 			fDragBeat = fNotes[hit].startBeat;
 			fDragLength = fNotes[hit].lengthBeats;
 			fGrabBeat = BeatAt(where.x) - fNotes[hit].startBeat;
+			fGrabIndex = hit;
+			TakeSnap();
 			SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 			Invalidate();
 			return;
 		}
-		MidiNote note;
-		note.track = fTrack;
-		note.pitch = pitch;
-		note.startBeat = beat;
-		note.lengthBeats = GridSnap();
-		if (note.lengthBeats < 0.25f)
-			note.lengthBeats = 0.25f;
-		note.velocity = 96;
-		if (!SendAdd(note))
-			return;
-		fNotes.push_back(note);
-		fSelected = (int)fNotes.size() - 1;
-		float end = note.startBeat + note.lengthBeats;
-		if (end > fSongEnd)
-			fSongEnd = ceilf(end / (float)fBeatsPerBar) * (float)fBeatsPerBar;
-		Invalidate();
+		// A still click plants a note. A drag past the threshold is the marquee.
+		fDragNote = 3;
+		fDragMoved = false;
+		fDragOrigin = where;
+		fMarqueeNow = where;
+		fMarqueeAdd = shift;
+		fPendingPitch = pitch;
+		fPendingBeat = beat;
+		if (shift)
+			fMarqueeBase = fSelection;
+		else
+			fMarqueeBase.clear();
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 	}
 
 	void MouseUp(BPoint where)
 	{
 		(void)where;
-		if (fDragNote != 0 && fSelected >= 0 && fSelected < (int)fNotes.size()) {
-			MidiNote& note = fNotes[fSelected];
-			bool same = !fDragMoved
-				|| (note.pitch == fDragPitch
-					&& fabsf(note.startBeat - fDragBeat) < 0.001f
-					&& fabsf(note.lengthBeats - fDragLength) < 0.001f);
-			if (!same) {
-				MidiNote next = note;
-				if (!SendMove(fDragPitch, fDragBeat, next)) {
-					note.pitch = fDragPitch;
-					note.startBeat = fDragBeat;
-					note.lengthBeats = fDragLength;
-				} else {
-					float end = note.startBeat + note.lengthBeats;
-					if (end > fSongEnd) {
-						fSongEnd = ceilf(end / (float)fBeatsPerBar)
-							* (float)fBeatsPerBar;
-					}
-				}
-			}
-			Invalidate();
-		}
+		if (fDragNote == 3 && !fDragMoved)
+			PlantNote(fPendingPitch, fPendingBeat);
+		else if ((fDragNote == 1 || fDragNote == 2) && fDragMoved)
+			CommitMoves();
+		else if (fDragNote == 5)
+			CommitVelocity();
 		fDragNote = 0;
 		fScrollDrag = 0;
+		fShowVel = false;
+		Invalidate();
 	}
 
 	void MouseMoved(BPoint where, uint32 transit, const BMessage* message)
 	{
 		(void)message;
 		fPointer = where;
-		if (fDragNote != 0 && fSelected >= 0 && fSelected < (int)fNotes.size()) {
+		if (fDragNote == 3 || fDragNote == 4) {
+			if (fDragNote == 3) {
+				if (fabsf(where.x - fDragOrigin.x) < 3.f
+					&& fabsf(where.y - fDragOrigin.y) < 3.f)
+					return;
+				fDragNote = 4;
+				fDragMoved = true;
+			}
+			fMarqueeNow = where;
+			ApplyMarquee();
+			Invalidate();
+			return;
+		}
+		if (fDragNote == 5) {
+			ApplyVelocity(where.y);
+			Invalidate();
+			return;
+		}
+		if ((fDragNote == 1 || fDragNote == 2) && !fDragSnap.empty()) {
 			if (!fDragMoved) {
 				if (fabsf(where.x - fDragOrigin.x) < 3.f
 					&& fabsf(where.y - fDragOrigin.y) < 3.f)
 					return;
 				fDragMoved = true;
 			}
-			MidiNote& note = fNotes[fSelected];
 			if (fDragNote == 2) {
 				float end = SnapCeil(BeatAt(where.x));
-				float length = end - note.startBeat;
-				float minLength = GridSnap();
-				if (minLength < 0.125f)
-					minLength = 0.125f;
-				if (length < minLength)
-					length = minLength;
-				note.lengthBeats = length;
+				ApplyLength(end - fDragBeat - fDragLength);
 			} else {
 				int nextPitch = PitchAt(where.y);
-				if (nextPitch >= fPitchLo && nextPitch <= fPitchHi) {
-					note.pitch = nextPitch;
-					fKeyPitch = nextPitch;
+				if (nextPitch < fPitchLo || nextPitch > fPitchHi) {
+					if (fGrabIndex >= 0 && fGrabIndex < (int)fNotes.size())
+						nextPitch = fNotes[fGrabIndex].pitch;
+					else
+						nextPitch = fDragPitch;
 				}
+				int dPitch = nextPitch - fDragPitch;
 				float nextBeat = SnapBeat(BeatAt(where.x) - fGrabBeat);
 				if (nextBeat < 0.f)
 					nextBeat = 0.f;
-				note.startBeat = nextBeat;
+				float dBeat = nextBeat - fDragBeat;
+				ClampMove(&dPitch, &dBeat);
+				ApplyMove(dPitch, dBeat);
 			}
 			Invalidate();
 			return;
@@ -959,30 +1025,27 @@ public:
 
 	void NudgeSelected(float dBeat, int dPitch)
 	{
-		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+		if (fSelection.empty())
 			return;
-		MidiNote next = fNotes[fSelected];
-		next.pitch += dPitch;
-		if (next.pitch < fPitchLo || next.pitch > fPitchHi)
+		TakeSnap();
+		ClampMove(&dPitch, &dBeat);
+		if (dPitch == 0 && fabsf(dBeat) < 0.0001f)
 			return;
-		next.startBeat += dBeat;
-		if (next.startBeat < 0.f)
-			next.startBeat = 0.f;
-		if (!SendMove(fNotes[fSelected].pitch, fNotes[fSelected].startBeat, next))
+		ApplyMove(dPitch, dBeat);
+		if (!CommitMoves())
 			return;
-		fNotes[fSelected] = next;
-		fKeyPitch = next.pitch;
-		if (next.pitch > fTopPitch)
-			fTopPitch = next.pitch;
-		if (next.pitch < BottomPitch())
-			fTopPitch = next.pitch + VisibleRows() - 1;
-		ClampTop();
-		float end = next.startBeat + next.lengthBeats;
-		if (end > fSongEnd)
-			fSongEnd = ceilf(end / (float)fBeatsPerBar) * (float)fBeatsPerBar;
-		if (next.startBeat < fViewBeat || next.startBeat > fViewBeat + ViewSpan())
-			fViewBeat = next.startBeat - ViewSpan() * 0.25f;
-		ClampView();
+		if (fSelected >= 0 && fSelected < (int)fNotes.size()) {
+			const MidiNote& note = fNotes[fSelected];
+			if (note.pitch > fTopPitch)
+				fTopPitch = note.pitch;
+			if (note.pitch < BottomPitch())
+				fTopPitch = note.pitch + VisibleRows() - 1;
+			ClampTop();
+			if (note.startBeat < fViewBeat
+				|| note.startBeat > fViewBeat + ViewSpan())
+				fViewBeat = note.startBeat - ViewSpan() * 0.25f;
+			ClampView();
+		}
 		Invalidate();
 		if (Window() != NULL)
 			Window()->PostMessage(kMsgMidiBars);
@@ -990,28 +1053,42 @@ public:
 
 	void CopySelected()
 	{
-		if (fSelected < 0 || fSelected >= (int)fNotes.size())
-			return;
-		fClipboard = fNotes[fSelected];
-		fHasClipboard = true;
+		fClipboard.clear();
+		std::vector<int> order = fSelection;
+		std::sort(order.begin(), order.end(), [this](int a, int b) {
+			if (a < 0 || b < 0 || a >= (int)fNotes.size() || b >= (int)fNotes.size())
+				return a < b;
+			if (fNotes[a].startBeat != fNotes[b].startBeat)
+				return fNotes[a].startBeat < fNotes[b].startBeat;
+			return fNotes[a].pitch < fNotes[b].pitch;
+		});
+		for (size_t i = 0; i < order.size(); i++) {
+			int index = order[i];
+			if (index < 0 || index >= (int)fNotes.size())
+				continue;
+			fClipboard.push_back(fNotes[index]);
+		}
+		fHasClipboard = !fClipboard.empty();
 	}
 
 	void CutSelected()
 	{
-		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+		if (fSelection.empty())
 			return;
-		fClipboard = fNotes[fSelected];
-		fHasClipboard = true;
+		CopySelected();
 		DeleteSelected();
 	}
 
 	void PasteNotes()
 	{
-		if (!fHasClipboard)
+		if (!fHasClipboard || fClipboard.empty())
 			return;
-		float place = fCursorSet
-			? fCursorBeat
-			: fClipboard.startBeat + fClipboard.lengthBeats;
+		float origin = fClipboard[0].startBeat;
+		for (size_t i = 1; i < fClipboard.size(); i++) {
+			if (fClipboard[i].startBeat < origin)
+				origin = fClipboard[i].startBeat;
+		}
+		float place = fCursorSet ? fCursorBeat : origin + fClipboard[0].lengthBeats;
 		place = floorf(place);
 		if (place < 0.f)
 			place = 0.f;
@@ -1020,32 +1097,69 @@ public:
 			last = 0.f;
 		if (place > last)
 			place = last;
-		MidiNote note = fClipboard;
-		note.track = fTrack;
-		note.startBeat = place;
-		if (note.lengthBeats <= 0.f)
-			note.lengthBeats = 1.f;
-		if (note.pitch < 0 || note.pitch > 127)
-			return;
-		if (!SendAdd(note))
-			return;
-		fNotes.push_back(note);
-		fSelected = (int)fNotes.size() - 1;
-		fKeyPitch = note.pitch;
-		fCursorBeat = place + note.lengthBeats;
+		float shift = place - origin;
+		fVelOctave = -1;
+		fSelection.clear();
+		fSelected = -1;
+		for (size_t i = 0; i < fClipboard.size(); i++) {
+			MidiNote note = fClipboard[i];
+			note.track = fTrack;
+			note.startBeat = fClipboard[i].startBeat + shift;
+			if (note.startBeat < 0.f)
+				note.startBeat = 0.f;
+			if (note.lengthBeats <= 0.f)
+				note.lengthBeats = 1.f;
+			if (note.pitch < fPitchLo)
+				note.pitch = fPitchLo;
+			if (note.pitch > fPitchHi)
+				note.pitch = fPitchHi;
+			if (!SendAdd(note))
+				continue;
+			fNotes.push_back(note);
+			int index = (int)fNotes.size() - 1;
+			if (fSelected < 0)
+				fSelected = index;
+			fSelection.push_back(index);
+		}
+		if (fSelected >= 0)
+			fKeyPitch = fNotes[fSelected].pitch;
+		fCursorBeat = place;
 		fCursorSet = true;
+		GrowSong();
 		Invalidate();
 	}
 
 	void DeleteSelected()
 	{
-		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+		if (fSelection.empty())
 			return;
-		const MidiNote& note = fNotes[fSelected];
-		if (!SendDelete(note))
-			return;
-		fNotes.erase(fNotes.begin() + fSelected);
-		fSelected = -1;
+		fVelOctave = -1;
+		std::vector<char> drop(fNotes.size(), 0);
+		for (size_t i = 0; i < fSelection.size(); i++) {
+			int index = fSelection[i];
+			if (index >= 0 && index < (int)fNotes.size())
+				drop[(size_t)index] = 1;
+		}
+		for (int i = (int)fNotes.size() - 1; i >= 0; i--) {
+			if (drop[(size_t)i] != 1)
+				continue;
+			if (SendDelete(fNotes[(size_t)i]))
+				drop[(size_t)i] = 2;
+		}
+		std::vector<MidiNote> kept;
+		std::vector<int> still;
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (drop[(size_t)i] == 2)
+				continue;
+			if (drop[(size_t)i] == 1)
+				still.push_back((int)kept.size());
+			kept.push_back(fNotes[(size_t)i]);
+		}
+		fNotes.swap(kept);
+		fSelection.swap(still);
+		fSelected = fSelection.empty() ? -1 : fSelection[0];
+		if (fSelected >= 0)
+			fKeyPitch = fNotes[fSelected].pitch;
 		Invalidate();
 	}
 
@@ -1055,7 +1169,7 @@ public:
 		BRect bounds = Bounds();
 		int topPitch = fTopPitch;
 		int bottomPitch = BottomPitch();
-		float keysBottom = kRuler + VisibleRows() * kKeyH;
+		float keysBottom = KeysBottom();
 		float gridRight = GridRight();
 		int highlight = HighlightPitch();
 		SetHighColor(ui_rgb(28, 30, 34));
@@ -1065,7 +1179,7 @@ public:
 			float top = PitchTop(pitch);
 			bool natural = IsNatural(pitch);
 			rgb_color row = natural ? ui_rgb(46, 48, 54) : ui_rgb(30, 32, 36);
-			if (pitch == highlight)
+			if (KeyHot(pitch))
 				row = Blend(row, fColor, 0.22f);
 			else if (pitch == fHoverPitch)
 				row = Blend(row, ui_rgb(255, 255, 255), 0.06f);
@@ -1079,7 +1193,7 @@ public:
 			float top = PitchTop(pitch);
 			float bottom = top + kKeyH;
 			rgb_color key = ui_rgb(236, 234, 226);
-			if (pitch == highlight)
+			if (KeyHot(pitch))
 				key = Blend(key, fColor, 0.42f);
 			else if (pitch == fHoverPitch)
 				key = Blend(key, ui_rgb(255, 255, 255), 0.35f);
@@ -1094,7 +1208,7 @@ public:
 			float top = PitchTop(pitch);
 			float bottom = top + kKeyH;
 			rgb_color key = ui_rgb(24, 24, 28);
-			if (pitch == highlight)
+			if (KeyHot(pitch))
 				key = Blend(key, fColor, 0.62f);
 			else if (pitch == fHoverPitch)
 				key = ui_rgb(58, 58, 66);
@@ -1184,7 +1298,7 @@ public:
 				continue;
 			SetHighColor(fColor);
 			FillRect(note);
-			SetHighColor(i == fSelected
+			SetHighColor(IsSelected(i)
 				? ui_rgb(255, 255, 255) : ui_rgb(20, 16, 28));
 			StrokeRect(note);
 			if (i == fSelected && note.Width() > 10.f) {
@@ -1194,11 +1308,31 @@ public:
 			}
 		}
 
+		if (fDragNote == 4) {
+			BRect box = MarqueeRect();
+			if (box.top < kRuler)
+				box.top = kRuler;
+			if (box.bottom > keysBottom)
+				box.bottom = keysBottom;
+			if (box.left < kGutter)
+				box.left = kGutter;
+			if (box.right > gridRight)
+				box.right = gridRight;
+			if (box.left <= box.right && box.top <= box.bottom) {
+				SetHighColor(ui_rgb(40, 70, 100));
+				FillRect(box);
+				SetHighColor(ui_accent());
+				StrokeRect(box);
+			}
+		}
+
+		DrawVelocity(gridRight, keysBottom);
+
 		float head = BeatX(fPlayhead);
 		if (head >= kGutter && head <= gridRight) {
 			SetHighColor(ui_playhead());
 			SetPenSize(2);
-			StrokeLine(BPoint(head, 0), BPoint(head, keysBottom));
+			StrokeLine(BPoint(head, 0), BPoint(head, LaneBottom()));
 			SetPenSize(1);
 			FillTriangle(BPoint(head - 5, 0), BPoint(head + 5, 0),
 				BPoint(head, 8));
@@ -1242,6 +1376,14 @@ private:
 	static constexpr float kScrollW = 14.f;
 	static constexpr float kHScroll = 14.f;
 
+	struct DragSnap {
+		int		index;
+		int		pitch;
+		float	start;
+		float	length;
+		int		velocity;
+	};
+
 	static rgb_color Blend(rgb_color a, rgb_color b, float t)
 	{
 		if (t < 0.f)
@@ -1272,7 +1414,7 @@ private:
 
 	int VisibleRows() const
 	{
-		float body = GridBottom() - kRuler;
+		float body = KeysBottom() - kRuler;
 		int rows = (int)(body / kKeyH);
 		if (rows < 1)
 			rows = 1;
@@ -1430,7 +1572,7 @@ private:
 		if (!NeedsScroll())
 			return BRect(-1, -1, -1, -1);
 		BRect bounds = Bounds();
-		float bottom = GridBottom();
+		float bottom = KeysBottom();
 		if (bottom < kRuler)
 			bottom = kRuler;
 		return BRect(bounds.right - kScrollW, kRuler, bounds.right, bottom);
@@ -1499,7 +1641,7 @@ private:
 
 	int PitchAt(float y) const
 	{
-		if (y < kRuler)
+		if (y < kRuler || y >= KeysBottom())
 			return -1;
 		int pitch = fTopPitch - (int)((y - kRuler) / kKeyH);
 		if (pitch > fTopPitch || pitch < BottomPitch())
@@ -1603,6 +1745,782 @@ private:
 		return ok;
 	}
 
+	bool SendVelocity(const MidiNote& note)
+	{
+		BMessage message(kMsgMidiVelocity);
+		message.AddInt32("track", note.track);
+		message.AddInt32("pitch", note.pitch);
+		message.AddFloat("start", note.startBeat);
+		message.AddInt32("velocity", note.velocity);
+		BMessage reply;
+		if (fTarget.SendMessage(&message, &reply, 30000000, 30000000) != B_OK)
+			return false;
+		bool ok = false;
+		reply.FindBool("ok", &ok);
+		return ok;
+	}
+
+	bool ShiftDown() const
+	{
+		if (Window() == NULL)
+			return false;
+		BMessage* message = Window()->CurrentMessage();
+		if (message == NULL)
+			return false;
+		int32 modifiers = 0;
+		if (message->FindInt32("modifiers", &modifiers) != B_OK)
+			return false;
+		return (modifiers & B_SHIFT_KEY) != 0;
+	}
+
+	bool IsSelected(int index) const
+	{
+		for (size_t i = 0; i < fSelection.size(); i++) {
+			if (fSelection[i] == index)
+				return true;
+		}
+		return false;
+	}
+
+	void SelectOnly(int index)
+	{
+		fVelOctave = -1;
+		fSelection.clear();
+		if (index < 0 || index >= (int)fNotes.size()) {
+			fSelected = -1;
+			return;
+		}
+		fSelection.push_back(index);
+		fSelected = index;
+		fKeyPitch = fNotes[index].pitch;
+	}
+
+	void ToggleSelect(int index)
+	{
+		fVelOctave = -1;
+		if (index < 0 || index >= (int)fNotes.size())
+			return;
+		for (size_t i = 0; i < fSelection.size(); i++) {
+			if (fSelection[i] != index)
+				continue;
+			fSelection.erase(fSelection.begin() + (int)i);
+			if (fSelected == index)
+				fSelected = fSelection.empty() ? -1 : fSelection.back();
+			if (fSelected >= 0)
+				fKeyPitch = fNotes[fSelected].pitch;
+			return;
+		}
+		fSelection.push_back(index);
+		fSelected = index;
+		fKeyPitch = fNotes[index].pitch;
+	}
+
+	// A note already in the group stays with it and becomes the primary.
+	void KeepGroup(int index)
+	{
+		fVelOctave = -1;
+		if (!IsSelected(index))
+			SelectOnly(index);
+		else if (index >= 0 && index < (int)fNotes.size()) {
+			fSelected = index;
+			fKeyPitch = fNotes[index].pitch;
+		}
+	}
+
+	void SelectPitch(int pitch)
+	{
+		fVelOctave = -1;
+		fKeyPitch = pitch;
+		fSelection.clear();
+		fSelected = -1;
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (fNotes[i].pitch != pitch)
+				continue;
+			if (fSelected < 0)
+				fSelected = i;
+			fSelection.push_back(i);
+		}
+	}
+
+	bool PitchSelected(int pitch) const
+	{
+		for (size_t i = 0; i < fSelection.size(); i++) {
+			int index = fSelection[i];
+			if (index < 0 || index >= (int)fNotes.size())
+				continue;
+			if (fNotes[index].pitch == pitch)
+				return true;
+		}
+		return false;
+	}
+
+	bool KeyHot(int pitch) const
+	{
+		if (pitch == fKeyPitch)
+			return true;
+		return PitchSelected(pitch);
+	}
+
+	float LaneHeight() const
+	{
+		// 72px under the keys. A short window shrinks it, and it stays usable.
+		float room = Bounds().Height() - kRuler - kHScroll - 8.f * kKeyH;
+		float height = 72.f;
+		if (height > room)
+			height = room;
+		float limit = Bounds().Height() - kRuler - kKeyH - kHScroll;
+		if (height > limit)
+			height = limit;
+		if (height < 36.f)
+			height = 36.f;
+		return height;
+	}
+
+	float KeysBottom() const
+	{
+		float top = GridBottom() - LaneHeight();
+		if (top < kRuler + kKeyH)
+			top = kRuler + kKeyH;
+		return top;
+	}
+
+	float LaneTop() const
+	{
+		return KeysBottom();
+	}
+
+	float LaneBottom() const
+	{
+		return GridBottom();
+	}
+
+	bool InLane(float y) const
+	{
+		return y >= LaneTop() && y <= LaneBottom();
+	}
+
+	float VelY(int velocity) const
+	{
+		int v = velocity;
+		if (v < 1)
+			v = 1;
+		if (v > 127)
+			v = 127;
+		float span = LaneBottom() - LaneTop();
+		if (span < 1.f)
+			span = 1.f;
+		float t = (float)(v - 1) / 126.f;
+		return LaneBottom() - t * span;
+	}
+
+	// One octave inside one bar is one velocity group. The bar is split into
+	// twelve columns, one per pitch, so a full chord cannot stack on one x.
+	int BarOf(float beat) const
+	{
+		int per = fBeatsPerBar > 0 ? fBeatsPerBar : 4;
+		if (beat < 0.f)
+			beat = 0.f;
+		return (int)floorf(beat / (float)per + 0.0001f);
+	}
+
+	int SlotOf(float beat) const
+	{
+		int per = fBeatsPerBar > 0 ? fBeatsPerBar : 4;
+		int bar = BarOf(beat);
+		float into = beat - (float)(bar * per);
+		if (into < 0.f)
+			into = 0.f;
+		int slot = (int)floorf(into / (float)per * 12.f);
+		if (slot < 0)
+			slot = 0;
+		if (slot > 11)
+			slot = 11;
+		return slot;
+	}
+
+	void ColumnX(int bar, int slot, float* left, float* right) const
+	{
+		int per = fBeatsPerBar > 0 ? fBeatsPerBar : 4;
+		float start = (float)(bar * per);
+		float x0 = BeatX(start);
+		float x1 = BeatX(start + (float)per);
+		float col = (x1 - x0) / 12.f;
+		if (col < 1.f)
+			col = 1.f;
+		if (left != NULL)
+			*left = x0 + (float)slot * col;
+		if (right != NULL)
+			*right = x0 + (float)(slot + 1) * col;
+	}
+
+	int ActiveOctave() const
+	{
+		if (fVelOctave >= 0)
+			return fVelOctave;
+		if (fSelected >= 0 && fSelected < (int)fNotes.size())
+			return fNotes[fSelected].pitch / 12;
+		int count[12];
+		for (int i = 0; i < 12; i++)
+			count[i] = 0;
+		for (size_t i = 0; i < fNotes.size(); i++) {
+			int octave = fNotes[i].pitch / 12;
+			if (octave >= 0 && octave < 12)
+				count[octave]++;
+		}
+		int mid = fTopPitch - VisibleRows() / 2;
+		if (mid < fPitchLo)
+			mid = fPitchLo;
+		if (mid > fPitchHi)
+			mid = fPitchHi;
+		int best = mid / 12;
+		int bestCount = 0;
+		int lo = fPitchLo / 12;
+		int hi = fPitchHi / 12;
+		for (int octave = lo; octave <= hi && octave < 12; octave++) {
+			if (count[octave] > bestCount) {
+				best = octave;
+				bestCount = count[octave];
+			}
+		}
+		return best;
+	}
+
+	void StepVelocityOctave()
+	{
+		int lo = fPitchLo / 12;
+		int hi = fPitchHi / 12;
+		if (hi < lo)
+			return;
+		bool used[12];
+		for (int i = 0; i < 12; i++)
+			used[i] = false;
+		int count = 0;
+		for (size_t i = 0; i < fNotes.size(); i++) {
+			int octave = fNotes[i].pitch / 12;
+			if (octave < 0 || octave >= 12 || used[octave])
+				continue;
+			used[octave] = true;
+			count++;
+		}
+		int current = ActiveOctave();
+		if (current < lo)
+			current = lo;
+		if (current > hi)
+			current = hi;
+		int span = hi - lo + 1;
+		for (int step = 1; step <= span; step++) {
+			int octave = lo + (current - lo + step) % span;
+			if (count == 0 || (octave >= 0 && octave < 12 && used[octave])) {
+				fVelOctave = octave;
+				return;
+			}
+		}
+	}
+
+	int ColumnRep(int bar, int pitch) const
+	{
+		int first = -1;
+		int selected = -1;
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (fNotes[i].pitch != pitch || BarOf(fNotes[i].startBeat) != bar)
+				continue;
+			if (first < 0)
+				first = i;
+			if (i == fSelected)
+				return i;
+			if (selected < 0 && IsSelected(i))
+				selected = i;
+		}
+		if (selected >= 0)
+			return selected;
+		return first;
+	}
+
+	void SelectColumn(int bar, int pitch)
+	{
+		fVelOctave = -1;
+		fSelection.clear();
+		fSelected = -1;
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (fNotes[i].pitch != pitch || BarOf(fNotes[i].startBeat) != bar)
+				continue;
+			if (fSelected < 0)
+				fSelected = i;
+			fSelection.push_back(i);
+		}
+		if (fSelected >= 0)
+			fKeyPitch = pitch;
+	}
+
+	void ToggleColumn(int bar, int pitch)
+	{
+		fVelOctave = -1;
+		int count = 0;
+		int selected = 0;
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (fNotes[i].pitch != pitch || BarOf(fNotes[i].startBeat) != bar)
+				continue;
+			count++;
+			if (IsSelected(i))
+				selected++;
+		}
+		if (count == 0)
+			return;
+		if (selected == count) {
+			std::vector<int> kept;
+			for (size_t i = 0; i < fSelection.size(); i++) {
+				int index = fSelection[i];
+				if (index < 0 || index >= (int)fNotes.size())
+					continue;
+				if (fNotes[index].pitch == pitch
+					&& BarOf(fNotes[index].startBeat) == bar)
+					continue;
+				kept.push_back(index);
+			}
+			fSelection.swap(kept);
+			fSelected = fSelection.empty() ? -1 : fSelection.back();
+			if (fSelected >= 0)
+				fKeyPitch = fNotes[fSelected].pitch;
+			return;
+		}
+		for (int i = 0; i < (int)fNotes.size(); i++) {
+			if (fNotes[i].pitch != pitch || BarOf(fNotes[i].startBeat) != bar)
+				continue;
+			if (IsSelected(i))
+				continue;
+			fSelection.push_back(i);
+			fSelected = i;
+			fKeyPitch = pitch;
+		}
+	}
+
+	BRect VelRect(const MidiNote& note) const
+	{
+		if (note.pitch / 12 != ActiveOctave())
+			return BRect(0, 0, -1, -1);
+		int slot = note.pitch % 12;
+		if (slot < 0)
+			slot += 12;
+		float left = 0.f;
+		float right = 0.f;
+		ColumnX(BarOf(note.startBeat), slot, &left, &right);
+		float inset = (right - left) > 3.f ? 1.f : 0.f;
+		left += inset;
+		right -= inset;
+		if (left < kGutter)
+			left = kGutter;
+		float gridRight = GridRight();
+		if (right > gridRight)
+			right = gridRight;
+		if (right <= left + 0.5f)
+			return BRect(0, 0, -1, -1);
+		float top = VelY(note.velocity);
+		float bottom = LaneBottom() - 1.f;
+		if (top > bottom - 2.f)
+			top = bottom - 2.f;
+		return BRect(left, top, right, bottom);
+	}
+
+	int VelocityHit(BPoint where) const
+	{
+		if (where.x < kGutter || !InLane(where.y))
+			return -1;
+		float beat = BeatAt(where.x);
+		if (beat < -0.001f)
+			return -1;
+		int bar = BarOf(beat);
+		int slot = SlotOf(beat);
+		int pitch = ActiveOctave() * 12 + slot;
+		if (pitch < fPitchLo || pitch > fPitchHi)
+			return -1;
+		return ColumnRep(bar, pitch);
+	}
+
+	static bool RectsHit(BRect a, BRect b)
+	{
+		if (a.left > a.right || a.top > a.bottom)
+			return false;
+		if (b.left > b.right || b.top > b.bottom)
+			return false;
+		if (a.right < b.left || b.right < a.left)
+			return false;
+		if (a.bottom < b.top || b.bottom < a.top)
+			return false;
+		return true;
+	}
+
+	BRect MarqueeRect() const
+	{
+		float left = fDragOrigin.x;
+		float top = fDragOrigin.y;
+		float right = fMarqueeNow.x;
+		float bottom = fMarqueeNow.y;
+		if (right < left) {
+			float swap = left;
+			left = right;
+			right = swap;
+		}
+		if (bottom < top) {
+			float swap = top;
+			top = bottom;
+			bottom = swap;
+		}
+		return BRect(left, top, right, bottom);
+	}
+
+	void ApplyMarquee()
+	{
+		fVelOctave = -1;
+		BRect box = MarqueeRect();
+		if (box.top < kRuler)
+			box.top = kRuler;
+		if (box.bottom > KeysBottom())
+			box.bottom = KeysBottom();
+		if (box.left < kGutter)
+			box.left = kGutter;
+		fSelection = fMarqueeBase;
+		if (box.left <= box.right && box.top <= box.bottom) {
+			for (int i = 0; i < (int)fNotes.size(); i++) {
+				if (!RectsHit(NoteRect(fNotes[i]), box))
+					continue;
+				if (!IsSelected(i))
+					fSelection.push_back(i);
+			}
+		}
+		if (!IsSelected(fSelected))
+			fSelected = fSelection.empty() ? -1 : fSelection[0];
+		if (fSelected >= 0 && fSelected < (int)fNotes.size())
+			fKeyPitch = fNotes[fSelected].pitch;
+	}
+
+	void TakeSnap()
+	{
+		fDragSnap.clear();
+		for (size_t i = 0; i < fSelection.size(); i++) {
+			int index = fSelection[i];
+			if (index < 0 || index >= (int)fNotes.size())
+				continue;
+			const MidiNote& note = fNotes[index];
+			DragSnap snap;
+			snap.index = index;
+			snap.pitch = note.pitch;
+			snap.start = note.startBeat;
+			snap.length = note.lengthBeats;
+			snap.velocity = note.velocity;
+			fDragSnap.push_back(snap);
+		}
+	}
+
+	void RestoreSnap()
+	{
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			MidiNote& note = fNotes[snap.index];
+			note.pitch = snap.pitch;
+			note.startBeat = snap.start;
+			note.lengthBeats = snap.length;
+			note.velocity = snap.velocity;
+		}
+	}
+
+	void ClampMove(int* dPitch, float* dBeat) const
+	{
+		if (dPitch == NULL || dBeat == NULL || fDragSnap.empty())
+			return;
+		int minPitch = 127;
+		int maxPitch = 0;
+		float minStart = 1.0e9f;
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			if (fDragSnap[i].pitch < minPitch)
+				minPitch = fDragSnap[i].pitch;
+			if (fDragSnap[i].pitch > maxPitch)
+				maxPitch = fDragSnap[i].pitch;
+			if (fDragSnap[i].start < minStart)
+				minStart = fDragSnap[i].start;
+		}
+		if (minPitch + *dPitch < fPitchLo)
+			*dPitch = fPitchLo - minPitch;
+		if (maxPitch + *dPitch > fPitchHi)
+			*dPitch = fPitchHi - maxPitch;
+		if (minStart + *dBeat < 0.f)
+			*dBeat = -minStart;
+	}
+
+	void ApplyMove(int dPitch, float dBeat)
+	{
+		fVelOctave = -1;
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			MidiNote& note = fNotes[snap.index];
+			note.pitch = snap.pitch + dPitch;
+			note.startBeat = snap.start + dBeat;
+			note.lengthBeats = snap.length;
+			note.velocity = snap.velocity;
+		}
+		if (fSelected >= 0 && fSelected < (int)fNotes.size())
+			fKeyPitch = fNotes[fSelected].pitch;
+	}
+
+	void ApplyLength(float dLen)
+	{
+		float minLength = GridSnap();
+		if (minLength < 0.125f)
+			minLength = 0.125f;
+		float shortest = 1.0e9f;
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			if (fDragSnap[i].length < shortest)
+				shortest = fDragSnap[i].length;
+		}
+		if (shortest + dLen < minLength)
+			dLen = minLength - shortest;
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			MidiNote& note = fNotes[snap.index];
+			note.pitch = snap.pitch;
+			note.startBeat = snap.start;
+			note.lengthBeats = snap.length + dLen;
+			note.velocity = snap.velocity;
+		}
+	}
+
+	void ApplyVelocity(float y)
+	{
+		float span = LaneBottom() - LaneTop();
+		if (span < 1.f)
+			span = 1.f;
+		int delta = (int)lroundf((fGrabY - y) / span * 126.f);
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			int velocity = snap.velocity + delta;
+			if (velocity < 1)
+				velocity = 1;
+			if (velocity > 127)
+				velocity = 127;
+			fNotes[snap.index].velocity = velocity;
+		}
+		fShowVel = true;
+	}
+
+	void GrowSong()
+	{
+		float per = (float)fBeatsPerBar;
+		if (per < 1.f)
+			per = 1.f;
+		for (size_t i = 0; i < fNotes.size(); i++) {
+			float end = fNotes[i].startBeat + fNotes[i].lengthBeats;
+			if (end > fSongEnd)
+				fSongEnd = ceilf(end / per) * per;
+		}
+	}
+
+	void PlantNote(int pitch, float beat)
+	{
+		if (pitch < fPitchLo || pitch > fPitchHi)
+			return;
+		MidiNote note;
+		note.track = fTrack;
+		note.pitch = pitch;
+		note.startBeat = beat;
+		note.lengthBeats = GridSnap();
+		if (note.lengthBeats < 0.25f)
+			note.lengthBeats = 0.25f;
+		note.velocity = 96;
+		if (!SendAdd(note))
+			return;
+		fNotes.push_back(note);
+		SelectOnly((int)fNotes.size() - 1);
+		GrowSong();
+	}
+
+	// Later notes move first when time moves forward, so two notes cannot
+	// land on the identity the next one still occupies. Pitch uses the same
+	// rule only when time stays put.
+	bool CommitMoves()
+	{
+		struct Change {
+			int index;
+			int oldPitch;
+			float oldStart;
+			float oldLength;
+			int newPitch;
+			float newStart;
+			float newLength;
+		};
+		std::vector<Change> changes;
+		int dPitch = 0;
+		float dBeat = 0.f;
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			const MidiNote& note = fNotes[snap.index];
+			bool same = note.pitch == snap.pitch
+				&& fabsf(note.startBeat - snap.start) < 0.001f
+				&& fabsf(note.lengthBeats - snap.length) < 0.001f;
+			if (same)
+				continue;
+			Change change;
+			change.index = snap.index;
+			change.oldPitch = snap.pitch;
+			change.oldStart = snap.start;
+			change.oldLength = snap.length;
+			change.newPitch = note.pitch;
+			change.newStart = note.startBeat;
+			change.newLength = note.lengthBeats;
+			if (changes.empty() || snap.index == fSelected) {
+				dPitch = note.pitch - snap.pitch;
+				dBeat = note.startBeat - snap.start;
+			}
+			changes.push_back(change);
+		}
+		if (changes.empty())
+			return true;
+		if (dBeat > 0.001f) {
+			std::sort(changes.begin(), changes.end(),
+				[](const Change& a, const Change& b) {
+					if (a.oldStart != b.oldStart)
+						return a.oldStart > b.oldStart;
+					return a.oldPitch > b.oldPitch;
+				});
+		} else if (dBeat < -0.001f) {
+			std::sort(changes.begin(), changes.end(),
+				[](const Change& a, const Change& b) {
+					if (a.oldStart != b.oldStart)
+						return a.oldStart < b.oldStart;
+					return a.oldPitch < b.oldPitch;
+				});
+		} else if (dPitch > 0) {
+			std::sort(changes.begin(), changes.end(),
+				[](const Change& a, const Change& b) {
+					return a.oldPitch > b.oldPitch;
+				});
+		} else if (dPitch < 0) {
+			std::sort(changes.begin(), changes.end(),
+				[](const Change& a, const Change& b) {
+					return a.oldPitch < b.oldPitch;
+				});
+		}
+		std::vector<Change> sent;
+		for (size_t i = 0; i < changes.size(); i++) {
+			const Change& change = changes[i];
+			MidiNote next = fNotes[change.index];
+			if (SendMove(change.oldPitch, change.oldStart, next)) {
+				sent.push_back(change);
+				continue;
+			}
+			for (int s = (int)sent.size() - 1; s >= 0; s--) {
+				MidiNote back;
+				back.track = fTrack;
+				back.pitch = sent[(size_t)s].oldPitch;
+				back.startBeat = sent[(size_t)s].oldStart;
+				back.lengthBeats = sent[(size_t)s].oldLength;
+				SendMove(sent[(size_t)s].newPitch, sent[(size_t)s].newStart, back);
+			}
+			RestoreSnap();
+			return false;
+		}
+		GrowSong();
+		return true;
+	}
+
+	void CommitVelocity()
+	{
+		for (size_t i = 0; i < fDragSnap.size(); i++) {
+			const DragSnap& snap = fDragSnap[i];
+			if (snap.index < 0 || snap.index >= (int)fNotes.size())
+				continue;
+			MidiNote& note = fNotes[snap.index];
+			if (note.velocity == snap.velocity)
+				continue;
+			if (!SendVelocity(note))
+				note.velocity = snap.velocity;
+		}
+	}
+
+	void DrawVelocity(float gridRight, float keysBottom)
+	{
+		float top = keysBottom;
+		float bottom = LaneBottom();
+		if (bottom <= top + 1.f)
+			return;
+		SetHighColor(ui_rgb(14, 20, 28));
+		FillRect(BRect(0, top, gridRight, bottom));
+		if (NeedsScroll()) {
+			SetHighColor(ui_rgb(18, 18, 20));
+			FillRect(BRect(gridRight + 1.f, top, Bounds().right, bottom));
+		}
+		int per = fBeatsPerBar > 0 ? fBeatsPerBar : 4;
+		int firstBar = (int)floorf(fViewBeat / (float)per);
+		int lastBar = (int)ceilf((fViewBeat + ViewSpan()) / (float)per) + 1;
+		SetHighColor(ui_rgb(40, 48, 60));
+		for (int bar = firstBar; bar <= lastBar; bar++) {
+			float beat = (float)(bar * per);
+			if (beat < 0.f || beat > fSongEnd + 0.001f)
+				continue;
+			float x = BeatX(beat);
+			if (x < kGutter || x > gridRight)
+				continue;
+			StrokeLine(BPoint(x, top), BPoint(x, bottom));
+		}
+		SetHighColor(ui_rgb(36, 44, 56));
+		float guide = VelY(64);
+		StrokeLine(BPoint(kGutter, guide), BPoint(gridRight, guide));
+		guide = VelY(96);
+		StrokeLine(BPoint(kGutter, guide), BPoint(gridRight, guide));
+		int octave = ActiveOctave();
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < (int)fNotes.size(); i++) {
+				if (fNotes[i].pitch / 12 != octave)
+					continue;
+				int barIndex = BarOf(fNotes[i].startBeat);
+				if (ColumnRep(barIndex, fNotes[i].pitch) != i)
+					continue;
+				bool hot = IsSelected(i);
+				if (pass == 0 && hot)
+					continue;
+				if (pass == 1 && !hot)
+					continue;
+				BRect bar = VelRect(fNotes[i]);
+				if (bar.left > bar.right)
+					continue;
+				rgb_color color = fColor;
+				if (!IsNatural(fNotes[i].pitch))
+					color = Blend(color, ui_rgb(14, 20, 28), 0.45f);
+				if (!hot)
+					color = Blend(color, ui_rgb(14, 20, 28), 0.35f);
+				SetHighColor(color);
+				FillRect(bar);
+				if (hot) {
+					SetHighColor(ui_rgb(255, 255, 255));
+					StrokeLine(BPoint(bar.left, bar.top), BPoint(bar.right, bar.top));
+				}
+			}
+		}
+		SetHighColor(ui_rgb(70, 74, 82));
+		StrokeLine(BPoint(0, top), BPoint(gridRight, top));
+		SetFontSize(11);
+		SetHighColor(ui_rgb(180, 188, 198));
+		DrawString("Vel", BPoint(6.f, top + 14.f));
+		char oct[16];
+		snprintf(oct, sizeof(oct), "%s%d", NoteName(octave * 12), octave - 1);
+		SetHighColor(ui_rgb(236, 240, 246));
+		DrawString(oct, BPoint(6.f, top + 28.f));
+		if (fShowVel && fSelected >= 0 && fSelected < (int)fNotes.size()) {
+			char text[8];
+			snprintf(text, sizeof(text), "%d", fNotes[fSelected].velocity);
+			SetHighColor(ui_rgb(255, 255, 255));
+			DrawString(text, BPoint(36.f, top + 14.f));
+		}
+	}
+
 	void ShowNoteMenu(BPoint where)
 	{
 		BPopUpMenu menu("notes", false, false);
@@ -1610,7 +2528,7 @@ private:
 		BMenuItem* copy = new BMenuItem("Copy", NULL, 'C', B_COMMAND_KEY);
 		BMenuItem* paste = new BMenuItem("Paste", NULL, 'V', B_COMMAND_KEY);
 		BMenuItem* remove = new BMenuItem("Delete", NULL);
-		bool selected = fSelected >= 0 && fSelected < (int)fNotes.size();
+		bool selected = !fSelection.empty();
 		cut->SetEnabled(selected);
 		copy->SetEnabled(selected);
 		paste->SetEnabled(fHasClipboard);
@@ -1648,7 +2566,7 @@ private:
 	int						fHoverPitch;
 	float					fCursorBeat;
 	bool					fCursorSet;
-	MidiNote				fClipboard;
+	std::vector<MidiNote>	fClipboard;
 	bool					fHasClipboard;
 	int						fTopPitch;
 	int						fScrollDrag;
@@ -1664,6 +2582,17 @@ private:
 	float					fDragLength;
 	float					fGrabBeat;
 	bool					fDragMoved;
+	int						fGrabIndex;
+	float					fGrabY;
+	bool					fMarqueeAdd;
+	bool					fShowVel;
+	int						fVelOctave;
+	int						fPendingPitch;
+	float					fPendingBeat;
+	BPoint					fMarqueeNow;
+	std::vector<int>		fSelection;
+	std::vector<int>		fMarqueeBase;
+	std::vector<DragSnap>	fDragSnap;
 };
 
 
