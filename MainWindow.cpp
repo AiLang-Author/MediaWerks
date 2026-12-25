@@ -1555,7 +1555,11 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 	if (strcmp(action, "editor-paste") == 0) {
-		PasteClipboard();
+		float beat = -1.f;
+		BMessage* current = CurrentMessage();
+		if (current != NULL)
+			current->FindFloat("beat", &beat);
+		PasteClipboard(beat);
 		return;
 	}
 	if (strcmp(action, "boost-region-gain") == 0
@@ -3872,6 +3876,21 @@ MainWindow::DispatchMessage(BMessage* message, BHandler* handler)
 	if (message->what == B_KEY_DOWN) {
 		int32 modifiers = message->FindInt32("modifiers");
 		const char* bytes = message->FindString("bytes");
+		if (bytes != NULL && (modifiers & B_COMMAND_KEY) != 0) {
+			char key = bytes[0];
+			if (key == 'x' || key == 'X') {
+				CutSelection();
+				return;
+			}
+			if (key == 'c' || key == 'C') {
+				CopySelection();
+				return;
+			}
+			if (key == 'v' || key == 'V') {
+				PasteClipboard();
+				return;
+			}
+		}
 		if (bytes != NULL && (modifiers & B_COMMAND_KEY) == 0) {
 			unsigned char key = (unsigned char)bytes[0];
 			if (key == B_SPACE) {
@@ -4736,7 +4755,7 @@ MainWindow::CutSelection()
 }
 
 void
-MainWindow::PasteClipboard()
+MainWindow::PasteClipboard(float beat)
 {
 	if (!fHasClipboard)
 		return;
@@ -4747,7 +4766,7 @@ MainWindow::PasteClipboard()
 	if (track < 0 || track >= (int)fSong.tracks.size())
 		return;
 	clip.track = track;
-	float start = fSong.Snap(fSong.playhead);
+	float start = beat >= 0.f ? fSong.Snap(beat) : fSong.Snap(fSong.playhead);
 	if (start < 0)
 		start = 0;
 	clip.startBeat = start;
