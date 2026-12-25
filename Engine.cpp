@@ -1,6 +1,7 @@
 #include "Engine.h"
 #include "FaderScale.h"
 #include "PluginHost.h"
+#include "Vst3Bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -37,7 +39,9 @@
 #include "ardour/filename_extensions.h"
 #include "ardour/gain_control.h"
 #include "ardour/import_status.h"
+#include "ardour/interthread_info.h"
 #include "ardour/internal_send.h"
+#include "ardour/playlist_source.h"
 #include "ardour/io.h"
 #include "ardour/location.h"
 #include "ardour/audio_buffer.h"
@@ -198,6 +202,7 @@ std::string gStatus = "Engine is not connected.";
 std::string gDetail = "Ardour UI prototype. The engine is not connected.";
 std::string gBackend = "Dummy";
 std::vector<EngineTrack> gTracks;
+EngineTrack gMasterChain;
 std::vector<EngineRegion> gRegions;
 std::vector<EngineNote> gNotes;
 std::vector<EngineAuto> gAutos;
@@ -273,6 +278,7 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 	gRegions.clear();
 	gNotes.clear();
 	gAutos.clear();
+	memset(&gMasterChain, 0, sizeof(gMasterChain));
 	reset_bound_inserts();
 	gRate = rate > 0 ? rate : 48000;
 	double b0 = beats_at_sample(0);
@@ -531,6 +537,21 @@ collect_arrangement(ARDOUR::Session* session, int rate)
 					gAutos.push_back(point);
 				}
 			}
+		}
+	}
+	if (session != NULL) {
+		std::shared_ptr<ARDOUR::Route> master = session->master_out();
+		if (master) {
+			copy_text(gMasterChain.name, sizeof(gMasterChain.name),
+				master->name());
+			gMasterChain.bus = 1;
+			int channels = (int)master->n_outputs().n_audio();
+			if (channels < 1)
+				channels = 1;
+			if (channels > 2)
+				channels = 2;
+			gMasterChain.channels = channels;
+			take_route_inserts(master, &gMasterChain);
 		}
 	}
 	fprintf(stderr, "engine: arrangement %d tracks %d regions bpm %.2f\n",
@@ -1262,6 +1283,43 @@ engine_sample_rate()
 	return gRate;
 }
 
+bool
+engine_pipeline(float* cpu, int* latency_us, int* xruns)
+{
+	if (cpu != NULL)
+		*cpu = 0;
+	if (latency_us != NULL)
+		*latency_us = 0;
+	if (xruns != NULL)
+		*xruns = 0;
+	ARDOUR::AudioEngine* engine = ARDOUR::AudioEngine::instance();
+	if (engine == NULL)
+		return false;
+	float load = engine->get_dsp_load();
+	int period = engine->usecs_per_cycle();
+	int io = 0;
+	int runs = 0;
+	{
+		std::lock_guard<std::mutex> guard(gMu);
+		if (gPhase.load() == kReady && gSession != NULL) {
+			runs = (int)gSession->get_xrun_count();
+			double rate = (double)gSession->nominal_sample_rate();
+			double samples = (double)gSession->io_latency();
+			if (rate > 1.0 && samples > 0.0)
+				io = (int)(samples * 1000000.0 / rate + 0.5);
+		}
+	}
+	if (period < 0)
+		period = 0;
+	if (cpu != NULL)
+		*cpu = load;
+	if (latency_us != NULL)
+		*latency_us = io > 0 ? io : period;
+	if (xruns != NULL)
+		*xruns = runs;
+	return true;
+}
+
 int
 engine_track_count()
 {
@@ -1339,12 +1397,15 @@ std::shared_ptr<ARDOUR::PluginInfo>
 find_plug(const EnginePlug& want)
 {
 	const ARDOUR::PluginInfoList* list = plugs_for(want.format);
-	if (list == NULL)
-		return std::shared_ptr<ARDOUR::PluginInfo>();
-	for (auto const& info : *list) {
-		if (info && plug_matches(*info, want))
-			return info;
+	if (list != NULL) {
+		for (auto const& info : *list) {
+			if (info && plug_matches(*info, want))
+				return info;
+		}
 	}
+	// The manager never scans /data/sandboxes/ardour/vst3. The bridge does.
+	if (want.format == kFormatVst3)
+		return vst3_plugin_info(want.name, want.path, want.uid);
 	return std::shared_ptr<ARDOUR::PluginInfo>();
 }
 
@@ -1892,7 +1953,9 @@ engine_set_inserts(const char* track, const EnginePlug* plugs, int count)
 		if (gPhase.load() != kReady || gSession == NULL)
 			return;
 		session = gSession;
-		route = route_named(session, track);
+		// route_named skips the master bus. Effects on Master still have
+		// to land on that route, ahead of its fader.
+		route = route_for_control(session, track);
 	}
 	if (!route) {
 		if (!wanted.empty()) {
@@ -1971,6 +2034,12 @@ engine_set_inserts(const char* track, const EnginePlug* plugs, int count)
 				want.name, track);
 			continue;
 		}
+		// The file fallback starts at one channel so the route is not
+		// marked as a generator. The module's own buses replace that.
+		if (info->creator == "VST3") {
+			info->n_inputs = plug->input_streams();
+			info->n_outputs = plug->output_streams();
+		}
 		std::shared_ptr<ARDOUR::PluginInsert> insert(
 			new ARDOUR::PluginInsert(*session, *route, plug));
 		int added = route->add_processor(insert, ARDOUR::PreFader, NULL, true);
@@ -2006,29 +2075,20 @@ engine_set_inserts(const char* track, const EnginePlug* plugs, int count)
 }
 
 bool
-engine_set_insert_enabled(const char* track, int index, int enabled)
+engine_set_insert_enabled(const char* track, const char* name, int enabled)
 {
-	if (track == NULL || track[0] == '\0' || index < 0)
+	if (track == NULL || track[0] == '\0' || name == NULL || name[0] == '\0')
 		return false;
-	int seen = 0;
-	for (size_t i = 0; i < gInserts.size(); i++) {
-		if (gInserts[i].track != track)
-			continue;
-		if (seen != index) {
-			seen++;
-			continue;
-		}
-		if (!gInserts[i].proc)
-			return false;
-		bool want = enabled != 0;
-		if (gInserts[i].proc->enabled() == want)
-			return true;
-		gInserts[i].proc->enable(want);
-		fprintf(stderr, "engine: insert %s on %s %s\n",
-			gInserts[i].name.c_str(), track, want ? "on" : "bypassed");
+	std::shared_ptr<ARDOUR::PluginInsert> insert = insert_named(track, name);
+	if (!insert)
+		return false;
+	bool want = enabled != 0;
+	if (insert->enabled() == want)
 		return true;
-	}
-	return false;
+	insert->enable(want);
+	fprintf(stderr, "engine: insert %s on %s %s\n",
+		name, track, want ? "on" : "bypassed");
+	return true;
 }
 
 bool
@@ -2040,6 +2100,20 @@ engine_set_insert_param(const char* track, const char* name, int index, float no
 	if (!insert)
 		return false;
 	return write_norm(insert, index, norm);
+}
+
+std::shared_ptr<ARDOUR::Plugin>
+engine_insert_plugin(const char* track, const char* name)
+{
+	if (track == NULL || track[0] == '\0' || name == NULL || name[0] == '\0')
+		return std::shared_ptr<ARDOUR::Plugin>();
+	std::lock_guard<std::mutex> guard(gMu);
+	if (gPhase.load() != kReady)
+		return std::shared_ptr<ARDOUR::Plugin>();
+	std::shared_ptr<ARDOUR::PluginInsert> insert = insert_named(track, name);
+	if (!insert || insert->get_count() < 1)
+		return std::shared_ptr<ARDOUR::Plugin>();
+	return insert->plugin(0);
 }
 
 int
@@ -2093,6 +2167,17 @@ engine_master(EngineStrip* out)
 	if (!master)
 		return false;
 	fill_strip(master, out);
+	return true;
+}
+
+bool
+engine_master_chain(EngineTrack* out)
+{
+	if (out == NULL || gPhase.load() != kReady)
+		return false;
+	if (gMasterChain.name[0] == '\0')
+		return false;
+	*out = gMasterChain;
 	return true;
 }
 
@@ -3793,11 +3878,11 @@ engine_combine_regions(const char* id_a, const char* id_b, EnginePlacement* out)
 			return false;
 		}
 		fill_placement(born, out);
-		const char* source = out->path[0][0] != '\0' ? out->path[0] : born->name().c_str();
+		std::string source = out->path[0][0] != '\0' ? out->path[0] : born->name();
 		if (!born->sources().empty() && born->sources()[0])
-			source = born->sources()[0]->name().c_str();
+			source = born->sources()[0]->name();
 		fprintf(stderr, "engine: combine %s source %s\n",
-			born->name().c_str(), source);
+			born->name().c_str(), source.c_str());
 		return true;
 	} catch (const std::exception& error) {
 		fprintf(stderr, "engine: combine failed %s\n", error.what());
@@ -5674,5 +5759,873 @@ engine_paint(const char* track, double beat, double beats, EnginePlacement* out)
 	if (!engine_import_file(path, track, beat, out))
 		return false;
 	fprintf(stderr, "engine: paint %s %.2f\n", track, beat);
+	return true;
+}
+
+static std::shared_ptr<ARDOUR::Track>
+audio_track_named(ARDOUR::Session* session, const std::string& name)
+{
+	std::shared_ptr<ARDOUR::Route> route = route_named(session, name);
+	std::shared_ptr<ARDOUR::Track> track
+		= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+	if (!track || track->data_type() != ARDOUR::DataType::AUDIO)
+		return std::shared_ptr<ARDOUR::Track>();
+	return track;
+}
+
+static std::shared_ptr<ARDOUR::Track>
+track_holding(ARDOUR::Session* session, const std::shared_ptr<ARDOUR::Region>& region)
+{
+	if (session == NULL || !region)
+		return std::shared_ptr<ARDOUR::Track>();
+	std::shared_ptr<ARDOUR::Playlist> playlist = region->playlist();
+	if (!playlist)
+		return std::shared_ptr<ARDOUR::Track>();
+	std::shared_ptr<ARDOUR::RouteList const> routes = session->get_routes();
+	if (!routes)
+		return std::shared_ptr<ARDOUR::Track>();
+	for (auto const& route : *routes) {
+		std::shared_ptr<ARDOUR::Track> track
+			= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+		if (track && track->playlist() == playlist)
+			return track;
+	}
+	return std::shared_ptr<ARDOUR::Track>();
+}
+
+static std::shared_ptr<ARDOUR::Region>
+region_id(const char* id)
+{
+	if (id == NULL || id[0] == '\0')
+		return std::shared_ptr<ARDOUR::Region>();
+	try {
+		return ARDOUR::RegionFactory::region_by_id(PBD::ID(id));
+	} catch (...) {
+		return std::shared_ptr<ARDOUR::Region>();
+	}
+}
+
+static bool
+beat_span_samples(double start_beat, double end_beat, ARDOUR::samplepos_t* start,
+	ARDOUR::samplepos_t* end)
+{
+	if (start == NULL || end == NULL)
+		return false;
+	if (end_beat < start_beat) {
+		double swap = start_beat;
+		start_beat = end_beat;
+		end_beat = swap;
+	}
+	Temporal::TempoMap::fetch();
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map)
+		return false;
+	*start = beat_samples(map, start_beat);
+	*end = beat_samples(map, end_beat);
+	return *end > *start + 64;
+}
+
+static void
+cut_span(const std::shared_ptr<ARDOUR::Playlist>& playlist, Temporal::timepos_t const& at,
+	Temporal::timecnt_t const& span)
+{
+	std::list<ARDOUR::TimelineRange> ranges;
+	ranges.push_back(ARDOUR::TimelineRange(at, at + span, 0));
+	playlist->cut(ranges);
+}
+
+static std::shared_ptr<ARDOUR::Region>
+bounce_span(const std::shared_ptr<ARDOUR::Track>& track, ARDOUR::samplepos_t start,
+	ARDOUR::samplepos_t end, int processing, int replace, const char* name,
+	bool prefix)
+{
+	if (!track || name == NULL)
+		return std::shared_ptr<ARDOUR::Region>();
+	std::shared_ptr<ARDOUR::Processor> endpoint;
+	if (processing) {
+		endpoint = track->main_outs();
+		std::shared_ptr<ARDOUR::AudioTrack> audio
+			= std::dynamic_pointer_cast<ARDOUR::AudioTrack>(track);
+		if (replace && (!audio || !audio->bounceable(endpoint, false))) {
+			fprintf(stderr, "engine: bounce refused, channels\n");
+			return std::shared_ptr<ARDOUR::Region>();
+		}
+	}
+	Temporal::TempoMap::fetch();
+	ARDOUR::InterThreadInfo info;
+	return track->bounce_range(start, end, info, endpoint, false, name, prefix);
+}
+
+bool
+engine_bounce_region(const char* id, int processing, EnginePlacement* out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	if (!engine_ok() || out == NULL) {
+		fprintf(stderr, "engine: bounce refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Region> region = region_id(id);
+	std::shared_ptr<ARDOUR::Track> track = track_holding(session, region);
+	if (session == NULL || !region || !track
+		|| track->data_type() != ARDOUR::DataType::AUDIO) {
+		fprintf(stderr, "engine: bounce refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		ARDOUR::samplepos_t start = region->position_sample();
+		ARDOUR::samplepos_t end = start + region->length_samples();
+		std::string name = region->name();
+		if (name.empty())
+			name = "Bounced";
+		std::shared_ptr<ARDOUR::Region> born = bounce_span(track, start, end,
+			processing, 0, name.c_str(), false);
+		if (!born) {
+			fprintf(stderr, "engine: bounce failed\n");
+			return false;
+		}
+		fill_placement(born, out);
+		fprintf(stderr, "engine: bounce %s %s source %s\n",
+			processing ? "processed" : "plain", born->name().c_str(),
+			out->path[0][0] != '\0' ? out->path[0] : born->name().c_str());
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: bounce failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: bounce failed\n");
+		return false;
+	}
+}
+
+bool
+engine_export_region(const char* id, char* path_out, int path_size)
+{
+	if (path_out != NULL && path_size > 0)
+		path_out[0] = '\0';
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: export region refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Region> region = region_id(id);
+	std::shared_ptr<ARDOUR::AudioRegion> audio
+		= std::dynamic_pointer_cast<ARDOUR::AudioRegion>(region);
+	if (session == NULL || !audio) {
+		fprintf(stderr, "engine: export region refused\n");
+		return false;
+	}
+	bool whole = audio->whole_file()
+		|| (audio->start().is_zero()
+			&& audio->length() == audio->source_length(0));
+	if (whole) {
+		std::string have;
+		const ARDOUR::SourceList& sources = audio->sources();
+		if (!sources.empty()) {
+			std::shared_ptr<ARDOUR::FileSource> file
+				= std::dynamic_pointer_cast<ARDOUR::FileSource>(sources[0]);
+			if (file)
+				have = file->path();
+		}
+		if (path_out != NULL && path_size > 0)
+			copy_text(path_out, (size_t)path_size, have);
+		fprintf(stderr, "engine: export region whole %s\n",
+			have.empty() ? audio->name().c_str() : have.c_str());
+		return !have.empty();
+	}
+	std::string dir = session->session_directory().export_path();
+	if (dir.empty() || g_mkdir_with_parents(dir.c_str(), 0755) != 0) {
+		fprintf(stderr, "engine: export region failed\n");
+		return false;
+	}
+	std::string leaf = export_leaf(audio->name());
+	std::string path = dir + "/" + leaf + ".wav";
+	for (int n = 1; n < 1000 && access(path.c_str(), F_OK) == 0; n++) {
+		char suffix[32];
+		snprintf(suffix, sizeof(suffix), "-%d", n);
+		path = dir + "/" + leaf + suffix + ".wav";
+	}
+	int channels = (int)audio->n_channels();
+	if (channels < 1)
+		channels = 1;
+	if (channels > 2)
+		channels = 2;
+	SF_INFO info;
+	memset(&info, 0, sizeof(info));
+	info.samplerate = gRate > 0 ? gRate : 48000;
+	info.channels = channels;
+	info.format = SF_FORMAT_WAV | SF_FORMAT_FLOAT;
+	SNDFILE* out = sf_open(path.c_str(), SFM_WRITE, &info);
+	if (out == NULL) {
+		fprintf(stderr, "engine: export region failed %s\n", path.c_str());
+		return false;
+	}
+	const ARDOUR::samplecnt_t chunk = 4096;
+	std::vector<float> block((size_t)chunk);
+	std::vector<float> gain((size_t)chunk, 1.f);
+	std::vector<float> interleaved((size_t)chunk * (size_t)channels);
+	ARDOUR::samplepos_t pos = audio->position_sample();
+	ARDOUR::samplecnt_t left = audio->length_samples();
+	bool ok = true;
+	while (left > 0) {
+		ARDOUR::samplecnt_t n = left > chunk ? chunk : left;
+		for (int c = 0; c < channels; c++) {
+			std::fill(gain.begin(), gain.begin() + n, 1.f);
+			if (audio->read_at(block.data(), block.data(), gain.data(), pos, n,
+				(uint32_t)c) != n) {
+				ok = false;
+				break;
+			}
+			for (ARDOUR::samplecnt_t i = 0; i < n; i++)
+				interleaved[(size_t)i * (size_t)channels + (size_t)c] = block[(size_t)i];
+		}
+		if (!ok)
+			break;
+		if (sf_writef_float(out, interleaved.data(), n) != n) {
+			ok = false;
+			break;
+		}
+		pos += n;
+		left -= n;
+	}
+	sf_close(out);
+	if (!ok) {
+		unlink(path.c_str());
+		fprintf(stderr, "engine: export region failed %s\n", audio->name().c_str());
+		return false;
+	}
+	if (path_out != NULL && path_size > 0)
+		copy_text(path_out, (size_t)path_size, path);
+	fprintf(stderr, "engine: export region %s\n", path.c_str());
+	return true;
+}
+
+bool
+engine_bounce_range(const char* track, double start_beat, double end_beat,
+	int processing, int replace, EnginePlacement* out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	if (track == NULL || track[0] == '\0' || out == NULL || !engine_ok()) {
+		fprintf(stderr, "engine: consolidate refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Track> held = audio_track_named(session, track);
+	ARDOUR::samplepos_t start = 0;
+	ARDOUR::samplepos_t end = 0;
+	if (session == NULL || !held || !beat_span_samples(start_beat, end_beat, &start, &end)) {
+		fprintf(stderr, "engine: consolidate refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		const char* label = replace ? "Consolidated" : "Bounced";
+		std::shared_ptr<ARDOUR::Region> born = bounce_span(held, start, end,
+			processing, replace, label, true);
+		if (!born) {
+			fprintf(stderr, "engine: consolidate failed\n");
+			return false;
+		}
+		std::shared_ptr<ARDOUR::Region> placed = born;
+		if (replace) {
+			std::shared_ptr<ARDOUR::Playlist> playlist = held->playlist();
+			if (!playlist) {
+				fprintf(stderr, "engine: consolidate failed\n");
+				return false;
+			}
+			Temporal::timepos_t at(start);
+			cut_span(playlist, at, Temporal::timecnt_t(end - start));
+			PBD::PropertyList plist;
+			plist.add(ARDOUR::Properties::whole_file, false);
+			placed = ARDOUR::RegionFactory::create(born, plist);
+			if (!placed) {
+				fprintf(stderr, "engine: consolidate failed\n");
+				return false;
+			}
+			playlist->add_region(placed, at);
+		}
+		fill_placement(placed, out);
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: %s %s %.2f %.2f source %s\n",
+			replace ? "consolidate" : "bounce-range",
+			processing ? "processed" : "plain", start_beat, end_beat,
+			out->path[0][0] != '\0' ? out->path[0] : placed->name().c_str());
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: consolidate failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: consolidate failed\n");
+		return false;
+	}
+}
+
+bool
+engine_uncombine_region(const char* id)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: uncombine refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Region> region = region_id(id);
+	if (session == NULL || !region || !region->playlist()
+		|| region->playlist()->data_type() != ARDOUR::DataType::AUDIO) {
+		fprintf(stderr, "engine: uncombine refused\n");
+		return false;
+	}
+	const ARDOUR::SourceList& sources = region->sources();
+	std::shared_ptr<ARDOUR::PlaylistSource> compound;
+	if (!sources.empty())
+		compound = std::dynamic_pointer_cast<ARDOUR::PlaylistSource>(sources[0]);
+	if (!compound) {
+		fprintf(stderr, "engine: uncombine refused\n");
+		return false;
+	}
+	ensure_pool();
+	// uncombine records a diff on the restored regions. That asserts
+	// unless a reversible command is already open.
+	session->begin_reversible_command("uncombine");
+	try {
+		Temporal::TempoMap::fetch();
+		std::string name = region->name();
+		region->playlist()->uncombine(region);
+		session->commit_reversible_command();
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: uncombine %s\n", name.c_str());
+		return true;
+	} catch (const std::exception& error) {
+		session->abort_reversible_command();
+		fprintf(stderr, "engine: uncombine failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		session->abort_reversible_command();
+		fprintf(stderr, "engine: uncombine failed\n");
+		return false;
+	}
+}
+
+static bool
+shift_track(const char* track, double beat, double length, int remove)
+{
+	if (track == NULL || track[0] == '\0' || length < 0.05 || !engine_ok()) {
+		fprintf(stderr, "engine: %s refused\n", remove ? "remove time" : "insert time");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Track> held = audio_track_named(session, track);
+	std::shared_ptr<ARDOUR::Route> route = route_named(session, track);
+	ARDOUR::samplepos_t start = 0;
+	ARDOUR::samplepos_t end = 0;
+	if (session == NULL || !held || !held->playlist() || !route
+		|| !beat_span_samples(beat, beat + length, &start, &end)) {
+		fprintf(stderr, "engine: %s refused\n", remove ? "remove time" : "insert time");
+		return false;
+	}
+	ensure_pool();
+	// Route::shift records an automation memento and asserts without a command.
+	session->begin_reversible_command(remove ? "remove time" : "insert time");
+	try {
+		Temporal::TempoMap::fetch();
+		Temporal::timepos_t at(start);
+		Temporal::timecnt_t span(end - start);
+		std::shared_ptr<ARDOUR::Playlist> playlist = held->playlist();
+		if (remove) {
+			cut_span(playlist, at, span);
+			playlist->shift(at, -span, true);
+			route->shift(at, -span);
+		} else {
+			playlist->shift(at, span, true);
+			route->shift(at, span);
+		}
+		session->commit_reversible_command();
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: %s %s %.2f %.2f\n",
+			remove ? "remove time" : "insert time", track, beat, length);
+		return true;
+	} catch (const std::exception& error) {
+		session->abort_reversible_command();
+		fprintf(stderr, "engine: %s failed %s\n",
+			remove ? "remove time" : "insert time", error.what());
+		return false;
+	} catch (...) {
+		session->abort_reversible_command();
+		fprintf(stderr, "engine: %s failed\n", remove ? "remove time" : "insert time");
+		return false;
+	}
+}
+
+bool
+engine_insert_time(const char* track, double beat, double length)
+{
+	return shift_track(track, beat, length, 0);
+}
+
+bool
+engine_remove_time(const char* track, double beat, double length)
+{
+	return shift_track(track, beat, length, 1);
+}
+
+bool
+engine_playlist(const char* track, int copy, int which)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: playlist refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: playlist refused\n");
+		return false;
+	}
+	ensure_pool();
+	int changed = 0;
+	try {
+		std::shared_ptr<ARDOUR::RouteList const> routes = session->get_routes();
+		if (!routes) {
+			fprintf(stderr, "engine: playlist refused\n");
+			return false;
+		}
+		for (auto const& route : *routes) {
+			std::shared_ptr<ARDOUR::Track> held
+				= std::dynamic_pointer_cast<ARDOUR::Track>(route);
+			if (!held || held->data_type() != ARDOUR::DataType::AUDIO)
+				continue;
+			if (which == 0) {
+				if (track == NULL || route->name() != track)
+					continue;
+			} else if (which == 2) {
+				std::shared_ptr<ARDOUR::AutomationControl> rec
+					= held->rec_enable_control();
+				if (!rec || rec->get_value() < 0.5)
+					continue;
+			} else if (which != 1) {
+				fprintf(stderr, "engine: playlist refused\n");
+				return false;
+			}
+			int rc = copy ? held->use_copy_playlist() : held->use_new_playlist(ARDOUR::DataType::AUDIO);
+			if (rc != 0) {
+				fprintf(stderr, "engine: playlist failed %s\n", route->name().c_str());
+				continue;
+			}
+			const char* name = held->playlist() ? held->playlist()->name().c_str() : "";
+			fprintf(stderr, "engine: playlist %s %s %s\n",
+				copy ? "copy" : "new", route->name().c_str(), name);
+			changed++;
+		}
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: playlist failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: playlist failed\n");
+		return false;
+	}
+	if (changed < 1) {
+		fprintf(stderr, "engine: playlist refused\n");
+		return false;
+	}
+	collect_arrangement(session, gRate);
+	return true;
+}
+
+bool
+engine_tempo_from_bar(double start_beat, double end_beat)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: tempo from refused\n");
+		return false;
+	}
+	ARDOUR::samplepos_t start = 0;
+	ARDOUR::samplepos_t end = 0;
+	if (!beat_span_samples(start_beat, end_beat, &start, &end)) {
+		fprintf(stderr, "engine: tempo from refused\n");
+		return false;
+	}
+	Temporal::TempoMap::SharedPtr current = Temporal::TempoMap::read();
+	if (!current) {
+		fprintf(stderr, "engine: tempo from refused\n");
+		return false;
+	}
+	double bars = current->meter_at(Temporal::timepos_t(start)).divisions_per_bar();
+	if (bars < 1)
+		bars = 4;
+	int rate = gRate > 0 ? gRate : 48000;
+	double bpm = (60.0 * (double)rate * bars) / (double)(end - start);
+	if (bpm < 20.0)
+		bpm = 20.0;
+	if (bpm > 320.0)
+		bpm = 320.0;
+	ensure_pool();
+	try {
+		Temporal::TempoMap::WritableSharedPtr map = Temporal::TempoMap::write_copy();
+		if (!map) {
+			fprintf(stderr, "engine: tempo from failed\n");
+			return false;
+		}
+		Temporal::TempoMap::set(map);
+		Temporal::Tempo const& have = map->tempo_at(Temporal::timepos_t());
+		map->set_tempo(Temporal::Tempo(bpm, have.end_note_types_per_minute(), have.note_type()),
+			Temporal::timepos_t());
+		Temporal::TempoMap::update(map);
+	} catch (const std::exception& error) {
+		Temporal::TempoMap::abort_update();
+		fprintf(stderr, "engine: tempo from failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		Temporal::TempoMap::abort_update();
+		fprintf(stderr, "engine: tempo from failed\n");
+		return false;
+	}
+	refresh_bpm();
+	fprintf(stderr, "engine: tempo from %.2f\n", gBpm);
+	return true;
+}
+
+bool
+engine_region_op(const char* id, int op, double beat)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: region op refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Region> region = region_id(id);
+	if (session == NULL || !region || !region->playlist()) {
+		fprintf(stderr, "engine: region op refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		Temporal::TempoMap::fetch();
+		std::shared_ptr<ARDOUR::Playlist> playlist = region->playlist();
+		const char* what = "op";
+		if (op == 0) {
+			region->set_locked(!region->locked());
+			what = region->locked() ? "lock on" : "lock off";
+		} else if (op == 1) {
+			region->set_opaque(!region->opaque());
+			what = region->opaque() ? "opaque on" : "opaque off";
+		} else if (op == 2) {
+			Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+			region->set_sync_position(Temporal::timepos_t(beat_samples(map, beat)));
+			what = "sync";
+		} else if (op == 3) {
+			region->clear_sync_position();
+			what = "sync clear";
+		} else if (op == 4) {
+			playlist->raise_region(region);
+			what = "raise";
+		} else if (op == 5) {
+			playlist->lower_region(region);
+			what = "lower";
+		} else if (op == 6) {
+			playlist->raise_region_to_top(region);
+			what = "raise top";
+		} else if (op == 7) {
+			playlist->lower_region_to_bottom(region);
+			what = "lower bottom";
+		} else if (op == 8) {
+			region->move_to_natural_position();
+			what = "natural";
+		} else if (op == 9) {
+			std::shared_ptr<ARDOUR::AudioRegion> audio
+				= std::dynamic_pointer_cast<ARDOUR::AudioRegion>(region);
+			if (!audio) {
+				fprintf(stderr, "engine: region op refused\n");
+				return false;
+			}
+			audio->set_default_envelope();
+			what = "envelope";
+		} else {
+			fprintf(stderr, "engine: region op refused\n");
+			return false;
+		}
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: region %s %s\n", what, region->name().c_str());
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: region op failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: region op failed\n");
+		return false;
+	}
+}
+
+bool
+engine_repeat_region(const char* id, int times, int fill)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: duplicate refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Region> region = region_id(id);
+	if (session == NULL || !region || !region->playlist()) {
+		fprintf(stderr, "engine: duplicate refused\n");
+		return false;
+	}
+	if (!fill) {
+		if (times < 1)
+			times = 1;
+		if (times > 32)
+			times = 32;
+	}
+	ensure_pool();
+	try {
+		Temporal::TempoMap::fetch();
+		Temporal::timepos_t position = region->position() + region->length();
+		if (fill) {
+			Temporal::timepos_t end(session->current_end_sample());
+			Temporal::timecnt_t cap(region->length().samples() * 31);
+			Temporal::timepos_t limit = position + cap;
+			if (end > limit)
+				end = limit;
+			region->playlist()->duplicate_until(region, position, region->length(), end);
+			fprintf(stderr, "engine: fill %s\n", region->name().c_str());
+		} else {
+			region->playlist()->duplicate(region, position, (float)times);
+			fprintf(stderr, "engine: duplicate %s %d\n", region->name().c_str(), times);
+		}
+		collect_arrangement(session, gRate);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: duplicate failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: duplicate failed\n");
+		return false;
+	}
+}
+
+bool
+engine_sequence_track(const char* track)
+{
+	if (track == NULL || track[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: sequence refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Track> held = audio_track_named(session, track);
+	if (session == NULL || !held || !held->playlist()) {
+		fprintf(stderr, "engine: sequence refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		Temporal::TempoMap::fetch();
+		std::shared_ptr<ARDOUR::RegionList> listed = held->playlist()->region_list();
+		std::vector<std::shared_ptr<ARDOUR::Region> > regions;
+		if (listed) {
+			for (auto const& region : *listed) {
+				if (!region || region->whole_file() || region->locked()
+					|| region->position_locked())
+					continue;
+				regions.push_back(region);
+			}
+		}
+		std::sort(regions.begin(), regions.end(),
+			[](const std::shared_ptr<ARDOUR::Region>& a,
+				const std::shared_ptr<ARDOUR::Region>& b) {
+				return a->position() < b->position();
+			});
+		if (regions.empty()) {
+			fprintf(stderr, "engine: sequence refused\n");
+			return false;
+		}
+		Temporal::timepos_t at = regions[0]->position();
+		for (size_t i = 0; i < regions.size(); i++) {
+			if (i > 0)
+				regions[i]->set_position(at);
+			at = regions[i]->position() + regions[i]->length();
+		}
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: sequence %s %d\n", track, (int)regions.size());
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: sequence failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: sequence failed\n");
+		return false;
+	}
+}
+
+bool
+engine_separate_range(const char* track, double start_beat, double end_beat)
+{
+	if (track == NULL || track[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: separate refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Track> held = audio_track_named(session, track);
+	ARDOUR::samplepos_t start = 0;
+	ARDOUR::samplepos_t end = 0;
+	if (session == NULL || !held || !held->playlist()
+		|| !beat_span_samples(start_beat, end_beat, &start, &end)) {
+		fprintf(stderr, "engine: separate refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		Temporal::TempoMap::fetch();
+		held->playlist()->partition(Temporal::timepos_t(start), Temporal::timepos_t(end), false);
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: separate %s %.2f %.2f\n", track, start_beat, end_beat);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: separate failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: separate failed\n");
+		return false;
+	}
+}
+
+bool
+engine_section(double start_beat, double end_beat, double to_beat, int op)
+{
+	if (!engine_ok() || op < 0 || op > 2) {
+		fprintf(stderr, "engine: section refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	ARDOUR::samplepos_t start = 0;
+	ARDOUR::samplepos_t end = 0;
+	if (session == NULL || !beat_span_samples(start_beat, end_beat, &start, &end)) {
+		fprintf(stderr, "engine: section refused\n");
+		return false;
+	}
+	ensure_pool();
+	try {
+		Temporal::TempoMap::fetch();
+		Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+		ARDOUR::samplepos_t to = beat_samples(map, to_beat);
+		ARDOUR::SectionOperation kind = ARDOUR::CopyPasteSection;
+		const char* label = "copy";
+		if (op == 1) {
+			kind = ARDOUR::CutPasteSection;
+			label = "move";
+		} else if (op == 2) {
+			kind = ARDOUR::DeleteSection;
+			label = "delete";
+		}
+		session->cut_copy_section(Temporal::timepos_t(start), Temporal::timepos_t(end),
+			Temporal::timepos_t(to), kind);
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: section %s %.2f %.2f to %.2f\n",
+			label, start_beat, end_beat, to_beat);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: section failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: section failed\n");
+		return false;
+	}
+}
+
+bool
+engine_play_preroll(double beat)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: preroll refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: preroll refused\n");
+		return false;
+	}
+	Temporal::TempoMap::fetch();
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (!map) {
+		fprintf(stderr, "engine: preroll refused\n");
+		return false;
+	}
+	ensure_pool();
+	ARDOUR::samplepos_t at = beat_samples(map, beat);
+	ARDOUR::samplecnt_t preroll = session->preroll_samples(at);
+	ARDOUR::samplepos_t from = at > preroll ? at - preroll : 0;
+	session->request_locate(from, false, ARDOUR::MustRoll);
+	session->set_requested_return_sample(at);
+	fprintf(stderr, "engine: preroll %.2f from %lld\n", beat, (long long)from);
+	return true;
+}
+
+bool
+engine_roll_return(double start_beat, double return_beat)
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: return refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+	if (session == NULL || !map) {
+		fprintf(stderr, "engine: return refused\n");
+		return false;
+	}
+	ensure_pool();
+	Temporal::TempoMap::fetch();
+	map = Temporal::TempoMap::read();
+	ARDOUR::samplepos_t start = beat_samples(map, start_beat);
+	ARDOUR::samplepos_t back = beat_samples(map, return_beat);
+	session->request_roll_at_and_return(start, back);
+	fprintf(stderr, "engine: return %.2f to %.2f\n", start_beat, return_beat);
+	return true;
+}
+
+bool
+engine_solo_selection(const char* track, int roll, double start_beat, double end_beat)
+{
+	if (track == NULL || track[0] == '\0' || !engine_ok()) {
+		fprintf(stderr, "engine: solo refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	std::shared_ptr<ARDOUR::Route> route = route_named(session, track);
+	if (session == NULL || !route) {
+		fprintf(stderr, "engine: solo refused\n");
+		return false;
+	}
+	ensure_pool();
+	ARDOUR::StripableList list;
+	list.push_back(route);
+	session->solo_selection(list, true);
+	if (roll) {
+		Temporal::TempoMap::fetch();
+		Temporal::TempoMap::SharedPtr map = Temporal::TempoMap::read();
+		ARDOUR::samplepos_t start = beat_samples(map, start_beat);
+		ARDOUR::samplepos_t end = beat_samples(map, end_beat);
+		if (end > start + 64)
+			session->request_bounded_roll(start, end);
+		else
+			session->request_roll(ARDOUR::TRS_UI);
+	}
+	fprintf(stderr, "engine: solo %s\n", track);
+	return true;
+}
+
+bool
+engine_midi_panic()
+{
+	if (!engine_ok()) {
+		fprintf(stderr, "engine: panic refused\n");
+		return false;
+	}
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL) {
+		fprintf(stderr, "engine: panic refused\n");
+		return false;
+	}
+	ensure_pool();
+	session->midi_panic();
+	fprintf(stderr, "engine: panic\n");
 	return true;
 }
