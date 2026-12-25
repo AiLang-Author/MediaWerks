@@ -4883,6 +4883,65 @@ engine_move_midi_note(const char* track, int pitch, float start,
 }
 
 bool
+engine_set_midi_velocity(const char* track, int pitch, float start, int velocity)
+{
+	if (!engine_ok() || track == NULL)
+		return false;
+	if (pitch < 0 || pitch > 127)
+		return false;
+	if (velocity < 1)
+		velocity = 1;
+	if (velocity > 127)
+		velocity = 127;
+	if (start < 0.f)
+		start = 0.f;
+	ensure_pool();
+	ARDOUR::Session* session = ready_session();
+	if (session == NULL)
+		return false;
+	try {
+		std::shared_ptr<ARDOUR::MidiRegion> region = midi_region_named(session,
+			track, 0, NULL);
+		std::shared_ptr<ARDOUR::MidiModel> model = region ? region->model()
+			: std::shared_ptr<ARDOUR::MidiModel>();
+		if (!model)
+			return false;
+		double pos = Temporal::DoubleableBeats(region->position().beats()).to_double();
+		double origin = Temporal::DoubleableBeats(region->start().beats()).to_double();
+		typedef Evoral::Sequence<Temporal::Beats>::NotePtr NotePtr;
+		NotePtr hit;
+		for (auto const& note : model->notes()) {
+			if (!note || note->note() != pitch)
+				continue;
+			double at = pos + (Temporal::DoubleableBeats(note->time()).to_double() - origin);
+			if (fabs(at - start) < 0.05) {
+				hit = note;
+				break;
+			}
+		}
+		if (!hit)
+			return false;
+		if ((int)hit->velocity() == velocity)
+			return true;
+		ARDOUR::MidiModel::NoteDiffCommand* cmd = model->new_note_diff_command("velocity");
+		cmd->change(hit, ARDOUR::MidiModel::NoteDiffCommand::Velocity,
+			(uint8_t)velocity);
+		model->apply_diff_command_only(cmd);
+		delete cmd;
+		collect_arrangement(session, gRate);
+		fprintf(stderr, "engine: midi velocity %s %d %.2f %d\n",
+			track, pitch, start, velocity);
+		return true;
+	} catch (const std::exception& error) {
+		fprintf(stderr, "engine: midi failed %s\n", error.what());
+		return false;
+	} catch (...) {
+		fprintf(stderr, "engine: midi failed\n");
+		return false;
+	}
+}
+
+bool
 engine_edit_midi(const char* track, int op, float amount)
 {
 	if (!engine_ok() || track == NULL)
@@ -4943,7 +5002,7 @@ engine_edit_midi(const char* track, int op, float amount)
 					Temporal::Beats::from_double(source));
 			}
 			fprintf(stderr, "engine: midi quantize %s %.3f\n", name.c_str(), grid);
-		} else {
+		} else if (op == 2) {
 			for (size_t i = 0; i + 1 < notes.size(); i++) {
 				double len = Temporal::DoubleableBeats(
 					notes[i + 1]->time() - notes[i]->time()).to_double();
@@ -4953,6 +5012,58 @@ engine_edit_midi(const char* track, int op, float amount)
 					Temporal::Beats::from_double(len));
 			}
 			fprintf(stderr, "engine: midi legato %s\n", name.c_str());
+		} else if (op == 3) {
+			std::vector<size_t> byPitch[128];
+			for (size_t i = 0; i < notes.size(); i++) {
+				int pitch = (int)notes[i]->note();
+				if (pitch < 0 || pitch > 127)
+					continue;
+				byPitch[pitch].push_back(i);
+			}
+			int shortened = 0;
+			int removed = 0;
+			for (int pitch = 0; pitch < 128; pitch++) {
+				std::vector<size_t>& group = byPitch[pitch];
+				if (group.size() < 2)
+					continue;
+				std::sort(group.begin(), group.end(),
+					[&](size_t a, size_t b) {
+						if (notes[a]->time() < notes[b]->time())
+							return true;
+						if (notes[b]->time() < notes[a]->time())
+							return false;
+						return a < b;
+					});
+				for (size_t g = 0; g + 1 < group.size(); g++) {
+					NotePtr earlier = notes[group[g]];
+					NotePtr next = notes[group[g + 1]];
+					double start = Temporal::DoubleableBeats(earlier->time()).to_double();
+					double len = Temporal::DoubleableBeats(earlier->length()).to_double();
+					double nextStart = Temporal::DoubleableBeats(next->time()).to_double();
+					if (start + len <= nextStart + 0.0001)
+						continue;
+					double keep = nextStart - start;
+					// A stub shorter than a tick is the note that lost. Drop it.
+					if (keep < 0.05) {
+						cmd->remove(earlier);
+						removed++;
+					} else {
+						cmd->change(earlier, ARDOUR::MidiModel::NoteDiffCommand::Length,
+							Temporal::Beats::from_double(keep));
+						shortened++;
+					}
+				}
+			}
+			fprintf(stderr, "engine: midi overlap %s short %d drop %d\n",
+				name.c_str(), shortened, removed);
+			if (shortened == 0 && removed == 0) {
+				delete cmd;
+				return true;
+			}
+		} else {
+			delete cmd;
+			fprintf(stderr, "engine: midi refused %s\n", name.c_str());
+			return false;
 		}
 		model->apply_diff_command_only(cmd);
 		delete cmd;

@@ -1005,7 +1005,8 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 	if (strcmp(action, "transpose-region") == 0 || strcmp(action, "quantize-region") == 0
-		|| strcmp(action, "legatize-region") == 0) {
+		|| strcmp(action, "legatize-region") == 0
+		|| strcmp(action, "remove-overlap") == 0) {
 		int track = fSong.selectedTrack;
 		if (fSong.selectedClip >= 0 && fSong.selectedClip < (int)fSong.clips.size()) {
 			int clipTrack = fSong.clips[(size_t)fSong.selectedClip].track;
@@ -1025,6 +1026,8 @@ MainWindow::HandleMenuAction(const char* action)
 			amount = fSong.snapBeats > 0.01f ? fSong.snapBeats : 1.f;
 		} else if (strcmp(action, "legatize-region") == 0)
 			op = 2;
+		else if (strcmp(action, "remove-overlap") == 0)
+			op = 3;
 		if (!engine_edit_midi(fSong.tracks[(size_t)track].name.String(), op, amount))
 			return;
 		for (size_t i = fSong.notes.size(); i > 0; i--) {
@@ -3878,6 +3881,34 @@ MainWindow::MessageReceived(BMessage* message)
 				ok = engine_move_midi_note(
 					fSong.tracks[(size_t)track].name.String(),
 					(int)pitch, start, (int)newPitch, newStart, newLength);
+				if (ok) {
+					float scroll = fScrollX;
+					ReloadKept();
+					SetScrollX(scroll);
+				}
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("ok", ok);
+				message->SendReply(&reply);
+			}
+			break;
+		}
+		case kMsgMidiVelocity:
+		{
+			int32 track = -1;
+			int32 pitch = -1;
+			int32 velocity = 96;
+			float start = 0;
+			bool ok = false;
+			message->FindInt32("track", &track);
+			message->FindInt32("pitch", &pitch);
+			message->FindInt32("velocity", &velocity);
+			message->FindFloat("start", &start);
+			if (track >= 0 && track < (int)fSong.tracks.size()) {
+				ok = engine_set_midi_velocity(
+					fSong.tracks[(size_t)track].name.String(),
+					(int)pitch, start, clamp_int((int)velocity, 1, 127));
 				if (ok) {
 					float scroll = fScrollX;
 					ReloadKept();

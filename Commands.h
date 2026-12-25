@@ -57,6 +57,7 @@ enum {
 	kMsgAddNote			= 'adnt',
 	kMsgDeleteNote		= 'dlnt',
 	kMsgMoveNote		= 'mvnt',
+	kMsgMidiVelocity	= 'mvel',
 	kMsgMidiHead		= 'phdl',
 	kMsgMidiZoom		= 'mzom',
 	kMsgMidiBars		= 'zlab',

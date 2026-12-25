@@ -19,9 +19,9 @@ Still later in this lane: line, parabola, and sine draw shapes, and a bend handl
 
 Same lane chrome. The header is a menu: Volume, Pan, then each plugin and its knobs. One lane is open at first. + stacks a second, and − on that lane puts it away. A parameter already showing on the other lane stays out of the menu. Pan is its own lane, center in the middle, L at the bottom, R at the top. A plugin lane is that knob, 0 at the bottom and full at the top. Two points arm playback for that parameter. Hiding a lane does not erase the curve.
 
-## Lane 3 — MIDI editing
+## Lane 3 — MIDI editing (this pass)
 
-Inside the roll: velocity, more than one selected note, and a marquee. On the region: patch change, remove overlap, transform, unlink, and deinterlace. Quantize, transpose, and legatize already run from the Region menu.
+Inside the roll: a velocity lane under the keys, more than one selected note, and a marquee. Each bar shows one octave as twelve columns, one pitch each, so a chord does not stack. Click the octave name to step to the next octave that has notes. Dragging moves or trims the whole selection. The lane does not scroll with the keys, and a click on empty grid still plants a note. On the region, Remove Overlap shortens a note that covers the next one on the same pitch. Patch change, transform, unlink, and deinterlace stay later. Quantize, transpose, and legatize already run from the Region menu.
 
 ## Lane 4 — Region finishing
 
