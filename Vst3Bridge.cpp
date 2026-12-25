@@ -484,6 +484,68 @@ vst3_detach(Vst3Plug* plug)
 	plug->attached = 0;
 }
 
+struct Vst3Live {
+	std::shared_ptr<ARDOUR::VST3Plugin> plugin;
+};
+
+static int
+attach_view(const std::shared_ptr<ARDOUR::VST3Plugin>& vst, unsigned long window)
+{
+	if (!vst || window == 0)
+		return 0;
+	Steinberg::IPlugView* view = vst->view();
+	if (view == NULL)
+		return 0;
+	void* parent = (void*)(uintptr_t)window;
+	if (view->attached(parent, Steinberg::kPlatformTypeX11EmbedWindowID)
+			== Steinberg::kResultOk)
+		return 1;
+	// A view left attached by a closed window refuses the next parent.
+	vst->close_view();
+	view = vst->view();
+	if (view == NULL)
+		return 0;
+	if (view->attached(parent, Steinberg::kPlatformTypeX11EmbedWindowID)
+			!= Steinberg::kResultOk) {
+		vst->close_view();
+		return 0;
+	}
+	return 1;
+}
+
+Vst3Live*
+vst3_live_attach(const std::shared_ptr<ARDOUR::Plugin>& plugin, unsigned long window)
+{
+	std::shared_ptr<ARDOUR::VST3Plugin> vst
+		= std::dynamic_pointer_cast<ARDOUR::VST3Plugin>(plugin);
+	if (!vst) {
+		std::fprintf(stderr, "vst3: live editor is not VST3\n");
+		return NULL;
+	}
+	if (!attach_view(vst, window)) {
+		std::fprintf(stderr, "vst3: live editor refused window %lu\n", window);
+		return NULL;
+	}
+	Steinberg::IPlugView* view = vst->view();
+	Steinberg::ViewRect rect;
+	if (view != NULL && view->getSize(&rect) == Steinberg::kResultOk)
+		view->onSize(&rect);
+	Vst3Live* live = new Vst3Live();
+	live->plugin = vst;
+	std::fprintf(stderr, "vst3: live editor attached window %lu\n", window);
+	return live;
+}
+
+void
+vst3_live_detach(Vst3Live* live)
+{
+	if (live == NULL)
+		return;
+	if (live->plugin)
+		live->plugin->close_view();
+	delete live;
+}
+
 void
 vst3_idle(void)
 {
@@ -492,4 +554,24 @@ vst3_idle(void)
 	if (ticks == 1 || (ticks % 50) == 0)
 		std::fprintf(stderr, "vst3: idle %d\n", ticks);
 	g_main_context_iteration(NULL, FALSE);
+}
+
+std::shared_ptr<ARDOUR::PluginInfo>
+vst3_plugin_info(const char* name, const char* path, const char* uid)
+{
+	if (name == NULL || path == NULL || uid == NULL)
+		return std::shared_ptr<ARDOUR::PluginInfo>();
+	if (std::strlen(uid) != 32 || !is_elf(path))
+		return std::shared_ptr<ARDOUR::PluginInfo>();
+	std::shared_ptr<ARDOUR::VST3PluginInfo> info(new ARDOUR::VST3PluginInfo());
+	info->name = name;
+	info->path = path;
+	info->unique_id = uid;
+	// Marker so the engine can copy the live bus counts after load.
+	// A scanned plug-in keeps the vendor string from its factory.
+	info->creator = "VST3";
+	info->n_inputs.set_audio(1);
+	info->n_outputs.set_audio(1);
+	std::fprintf(stderr, "engine: vst3 %s from file\n", name);
+	return info;
 }

@@ -54,4 +54,24 @@ void		vst3_idle(void);
 }
 #endif
 
+#ifdef __cplusplus
+#include <memory>
+namespace ARDOUR {
+	class Plugin;
+	class PluginInfo;
+}
+// Editor of a processor that is already in the graph. Detach removes
+// the view and leaves the processor running. NULL when it is not a
+// VST3, or when the view will not embed.
+struct Vst3Live;
+Vst3Live*	vst3_live_attach(const std::shared_ptr<ARDOUR::Plugin>& plugin,
+				unsigned long window);
+void		vst3_live_detach(Vst3Live* live);
+// Ardour's plugin list does not see /data/sandboxes/ardour/vst3.
+// This builds a PluginInfo load() can use from the module we already scanned.
+// NULL when the path is not an ELF module or the uid is not 32 characters.
+std::shared_ptr<ARDOUR::PluginInfo>
+		vst3_plugin_info(const char* name, const char* path, const char* uid);
+#endif
+
 #endif
