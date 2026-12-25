@@ -899,10 +899,6 @@ MainWindow::HandleMenuAction(const char* action)
 		InvalidateSong();
 		return;
 	}
-	if (strcmp(action, "toggle-script-manager") == 0) {
-		engine_lua_routes();
-		return;
-	}
 	if (strcmp(action, "new-midi-track") == 0) {
 		if (fPlaying)
 			Stop();
@@ -943,6 +939,7 @@ MainWindow::HandleMenuAction(const char* action)
 		float value = count == 0 ? 0.85f : 0.4f;
 		if (kind == 1)
 			value = value * 2.f - 1.f;
+		fSong.showAuto = true;
 		AddAutoPoint(track, beat, value, kind);
 		return;
 	}
@@ -1008,7 +1005,8 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 	if (strcmp(action, "transpose-region") == 0 || strcmp(action, "quantize-region") == 0
-		|| strcmp(action, "legatize-region") == 0) {
+		|| strcmp(action, "legatize-region") == 0
+		|| strcmp(action, "remove-overlap") == 0) {
 		int track = fSong.selectedTrack;
 		if (fSong.selectedClip >= 0 && fSong.selectedClip < (int)fSong.clips.size()) {
 			int clipTrack = fSong.clips[(size_t)fSong.selectedClip].track;
@@ -1028,6 +1026,8 @@ MainWindow::HandleMenuAction(const char* action)
 			amount = fSong.snapBeats > 0.01f ? fSong.snapBeats : 1.f;
 		} else if (strcmp(action, "legatize-region") == 0)
 			op = 2;
+		else if (strcmp(action, "remove-overlap") == 0)
+			op = 3;
 		if (!engine_edit_midi(fSong.tracks[(size_t)track].name.String(), op, amount))
 			return;
 		for (size_t i = fSong.notes.size(); i > 0; i--) {
@@ -2230,20 +2230,8 @@ MainWindow::BuildMenus()
 		"set-tempo-from-edit-range", kMsgMenuAction);
 	edit->AddItem(tempo);
 	add_action(edit, "Smart Mode", "set-mouse-mode-object-range", kMsgMenuAction);
-	add_action(edit, "Show Automation Lane on Touch", "show-touched-automation",
+	add_action(edit, "Show Automation", "show-touched-automation",
 		kMsgMenuAction);
-	edit->AddSeparatorItem();
-	BMenu* lua = new BMenu("Lua Scripts");
-	add_action(lua, "Script Manager", "toggle-script-manager", kMsgMenuAction);
-	lua->AddSeparatorItem();
-	for (int script = 1; script <= 9; script++) {
-		char label[32];
-		char action[32];
-		snprintf(label, sizeof(label), "Unset #%d", script);
-		snprintf(action, sizeof(action), "script-%d", script);
-		add_action(lua, label, action, kMsgMenuAction);
-	}
-	edit->AddItem(lua);
 	edit->AddSeparatorItem();
 	add_action(edit, "Preferences", "menu-show-preferences", kMsgOptions);
 	fMenu->AddItem(edit);
@@ -2642,7 +2630,7 @@ MainWindow::BuildMenus()
 		kMsgMenuAction);
 	view->AddItem(layers);
 	BMenu* automation = new BMenu("Automation");
-	add_action(automation, "Toggle All Existing Automation",
+	add_action(automation, "Show Automation",
 		"toggle-all-existing-automation", kMsgMenuAction);
 	add_action(automation, "Add Gain Point", "auto-point", kMsgMenuAction);
 	add_action(automation, "Add Pan Point", "auto-point-pan", kMsgMenuAction);
@@ -2943,6 +2931,24 @@ MainWindow::Relayout()
 		fMixerHeight = mixerH;
 	}
 	float arrangeH = bodyH - mixerH - splitH;
+	if (docked) {
+		// A second automation lane keeps its 56 px. The mixer gives up
+		// a little height so the lane is not clipped. The saved split
+		// stays put for the next time the lanes are closed.
+		float stack = fSong.rulerHeight + 12.f;
+		for (int i = 0; i < (int)fSong.tracks.size(); i++)
+			stack += fSong.TrackExtent(i);
+		float slack = arrangeH - stack;
+		if (slack < 6.f) {
+			float take = 6.f - slack;
+			if (mixerH - take < 120.f)
+				take = mixerH - 120.f;
+			if (take > 0.f) {
+				mixerH -= take;
+				arrangeH = bodyH - mixerH - splitH;
+			}
+		}
+	}
 	if (arrangeH < 40)
 		arrangeH = 40;
 
@@ -3888,6 +3894,34 @@ MainWindow::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+		case kMsgMidiVelocity:
+		{
+			int32 track = -1;
+			int32 pitch = -1;
+			int32 velocity = 96;
+			float start = 0;
+			bool ok = false;
+			message->FindInt32("track", &track);
+			message->FindInt32("pitch", &pitch);
+			message->FindInt32("velocity", &velocity);
+			message->FindFloat("start", &start);
+			if (track >= 0 && track < (int)fSong.tracks.size()) {
+				ok = engine_set_midi_velocity(
+					fSong.tracks[(size_t)track].name.String(),
+					(int)pitch, start, clamp_int((int)velocity, 1, 127));
+				if (ok) {
+					float scroll = fScrollX;
+					ReloadKept();
+					SetScrollX(scroll);
+				}
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("ok", ok);
+				message->SendReply(&reply);
+			}
+			break;
+		}
 		case kMsgDialogClosed:
 		{
 			void* ptr = NULL;
@@ -4045,6 +4079,8 @@ MainWindow::InvalidateSong()
 
 	if (IsHidden())
 		return;
+
+	Relayout();
 
 	BView* views[] = {
 		fMenu, fTransport, fTracks, fArrange, fInspector, fSplit, NULL
@@ -4325,14 +4361,16 @@ MainWindow::EndDrag(BPoint screen)
 			plugin_apply_chain(hit.track, fSong);
 		}
 	} else if ((drag.kind == kDragClip || drag.kind == kDragTrimStart
-			|| drag.kind == kDragTrimEnd) && drag.moved) {
+			|| drag.kind == kDragTrimEnd || drag.kind == kDragAuto
+			|| drag.kind == kDragAutoDraw) && drag.moved) {
 		NoteDirty();
 		engine_sync_arrangement(fSong);
 	}
 
 	if (drag.kind == kDragClip || drag.kind == kDragTrimStart
 		|| drag.kind == kDragTrimEnd || drag.kind == kDragCutLine
-		|| drag.kind == kDragRange || drag.kind == kDragArrangeScroll)
+		|| drag.kind == kDragRange || drag.kind == kDragArrangeScroll
+		|| drag.kind == kDragAuto || drag.kind == kDragAutoDraw)
 		InvalidateArrange();
 	else
 		InvalidateSong();
@@ -5130,6 +5168,8 @@ MainWindow::LoadArrangement(bool keep)
 		AutoPoint point;
 		point.track = item.track;
 		point.kind = item.kind;
+		point.slot = item.slot;
+		point.param = item.param;
 		point.beat = item.beat;
 		point.value = item.value;
 		fSong.autos.push_back(point);
@@ -5234,6 +5274,9 @@ MainWindow::AddAutoPoint(int track, float beat, float value, int kind)
 		kind = 0;
 	if (beat < 0.f)
 		beat = 0.f;
+	AutoLane lane;
+	lane.kind = kind;
+	fSong.RevealLane(track, lane);
 	if (kind == 1) {
 		if (value < -1.f)
 			value = -1.f;
@@ -5249,6 +5292,8 @@ MainWindow::AddAutoPoint(int track, float beat, float value, int kind)
 	AutoPoint point;
 	point.track = track;
 	point.kind = kind;
+	point.slot = kind == 2 ? lane.slot : 0;
+	point.param = kind == 2 ? lane.param : 0;
 	point.beat = beat;
 	point.value = value;
 	fSong.autos.push_back(point);
