@@ -594,7 +594,12 @@ public:
 		fPitchLo(48),
 		fPitchHi(71),
 		fNotes(notes),
-		fSelected(-1)
+		fSelected(-1),
+		fKeyPitch(-1),
+		fHoverPitch(-1),
+		fCursorBeat(0),
+		fCursorSet(false),
+		fHasClipboard(false)
 	{
 		SetViewColor(ui_rgb(28, 30, 34));
 	}
@@ -607,29 +612,67 @@ public:
 
 	void MouseDown(BPoint where)
 	{
-		if (where.y < kRuler || where.x < kGutter)
+		if (where.y < kRuler)
 			return;
 		int pitch = PitchAt(where.y);
-		float beat = floorf(BeatAt(where.x));
 		if (pitch < fPitchLo || pitch > fPitchHi)
 			return;
+		MakeFocus(true);
+		bool secondary = SecondaryClick();
+
+		// The keyboard selects a pitch. It does not plant a note.
+		if (where.x < kGutter) {
+			fKeyPitch = pitch;
+			fSelected = -1;
+			for (int i = 0; i < (int)fNotes.size(); i++) {
+				if (fNotes[i].pitch == pitch) {
+					fSelected = i;
+					break;
+				}
+			}
+			Invalidate();
+			if (secondary)
+				ShowNoteMenu(where);
+			return;
+		}
+
+		float beat = floorf(BeatAt(where.x));
 		if (beat < fBeat0 || beat >= fBeat1)
 			return;
-		MakeFocus(true);
+		fKeyPitch = pitch;
+		fCursorBeat = beat;
+		fCursorSet = true;
+
+		int hit = -1;
 		for (int i = (int)fNotes.size() - 1; i >= 0; i--) {
 			if (NoteRect(fNotes[i]).Contains(where)) {
-				fSelected = i;
-				Invalidate();
-				return;
+				hit = i;
+				break;
 			}
 		}
-		for (size_t i = 0; i < fNotes.size(); i++) {
-			if (fNotes[i].pitch == pitch
-				&& fabsf(fNotes[i].startBeat - beat) < 0.01f) {
-				fSelected = (int)i;
-				Invalidate();
-				return;
+		if (hit < 0) {
+			for (size_t i = 0; i < fNotes.size(); i++) {
+				if (fNotes[i].pitch == pitch
+					&& fabsf(fNotes[i].startBeat - beat) < 0.01f) {
+					hit = (int)i;
+					break;
+				}
 			}
+		}
+		if (secondary) {
+			if (hit >= 0) {
+				fSelected = hit;
+				fKeyPitch = fNotes[hit].pitch;
+			}
+			Invalidate();
+			ShowNoteMenu(where);
+			return;
+		}
+		if (hit >= 0) {
+			fSelected = hit;
+			fKeyPitch = fNotes[hit].pitch;
+			Invalidate();
+			return;
 		}
 		MidiNote note;
 		note.track = fTrack;
@@ -637,15 +680,69 @@ public:
 		note.startBeat = beat;
 		note.lengthBeats = 1.f;
 		note.velocity = 96;
-		BMessage message(kMsgAddNote);
-		message.AddInt32("track", note.track);
-		message.AddInt32("pitch", note.pitch);
-		message.AddFloat("start", note.startBeat);
-		message.AddFloat("length", note.lengthBeats);
-		message.AddInt32("velocity", note.velocity);
-		fTarget.SendMessage(&message);
+		SendAdd(note);
 		fNotes.push_back(note);
 		fSelected = (int)fNotes.size() - 1;
+		Invalidate();
+	}
+
+	void MouseMoved(BPoint where, uint32 transit, const BMessage* message)
+	{
+		(void)message;
+		int pitch = -1;
+		if (transit != B_EXITED_VIEW && where.y >= kRuler)
+			pitch = PitchAt(where.y);
+		if (pitch < fPitchLo || pitch > fPitchHi)
+			pitch = -1;
+		if (pitch == fHoverPitch)
+			return;
+		fHoverPitch = pitch;
+		Invalidate();
+	}
+
+	void CopySelected()
+	{
+		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+			return;
+		fClipboard = fNotes[fSelected];
+		fHasClipboard = true;
+	}
+
+	void CutSelected()
+	{
+		if (fSelected < 0 || fSelected >= (int)fNotes.size())
+			return;
+		fClipboard = fNotes[fSelected];
+		fHasClipboard = true;
+		DeleteSelected();
+	}
+
+	void PasteNotes()
+	{
+		if (!fHasClipboard)
+			return;
+		float place = fCursorSet
+			? fCursorBeat
+			: fClipboard.startBeat + fClipboard.lengthBeats;
+		place = floorf(place);
+		if (place < fBeat0)
+			place = fBeat0;
+		float last = floorf(fBeat1 - 0.001f);
+		if (place > last)
+			place = last;
+		MidiNote note = fClipboard;
+		note.track = fTrack;
+		note.startBeat = place;
+		if (note.lengthBeats <= 0.f)
+			note.lengthBeats = 1.f;
+		if (note.pitch < 0 || note.pitch > 127)
+			return;
+		SendAdd(note);
+		fNotes.push_back(note);
+		fSelected = (int)fNotes.size() - 1;
+		fKeyPitch = note.pitch;
+		fCursorBeat = place + note.lengthBeats;
+		fCursorSet = true;
 		Invalidate();
 	}
 
@@ -672,25 +769,79 @@ public:
 		float rowH = (bounds.Height() - kRuler) / rows;
 		if (rowH < 1.f)
 			return;
+		int highlight = HighlightPitch();
 		SetFontSize(11);
 
 		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
 			float top = PitchTop(pitch, rowH);
 			bool natural = IsNatural(pitch);
-			SetHighColor(natural ? ui_rgb(46, 48, 54) : ui_rgb(30, 32, 36));
+			rgb_color row = natural ? ui_rgb(46, 48, 54) : ui_rgb(30, 32, 36);
+			if (pitch == highlight)
+				row = Blend(row, fColor, 0.22f);
+			else if (pitch == fHoverPitch)
+				row = Blend(row, ui_rgb(255, 255, 255), 0.06f);
+			SetHighColor(row);
 			FillRect(BRect(kGutter, top, bounds.right, top + rowH));
-			SetHighColor(ui_rgb(24, 26, 30));
-			FillRect(BRect(0, top, kGutter - 1, top + rowH));
-			if (pitch % 12 == 0 || natural)
-				SetHighColor(ui_rgb(220, 220, 224));
-			else
-				SetHighColor(ui_rgb(140, 144, 150));
+		}
+
+		SetHighColor(ui_rgb(236, 234, 226));
+		FillRect(BRect(0, kRuler, kGutter - 1, bounds.bottom));
+		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+			if (!IsNatural(pitch))
+				continue;
+			float top = PitchTop(pitch, rowH);
+			float bottom = top + rowH;
+			rgb_color key = ui_rgb(236, 234, 226);
+			if (pitch == highlight)
+				key = Blend(key, fColor, 0.42f);
+			else if (pitch == fHoverPitch)
+				key = Blend(key, ui_rgb(255, 255, 255), 0.35f);
+			SetHighColor(key);
+			FillRect(BRect(0, top, kGutter - 1, bottom));
+			SetHighColor(ui_rgb(168, 162, 150));
+			StrokeLine(BPoint(0, bottom), BPoint(kGutter - 1, bottom));
+		}
+		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+			if (IsNatural(pitch))
+				continue;
+			float top = PitchTop(pitch, rowH);
+			float bottom = top + rowH;
+			rgb_color key = ui_rgb(24, 24, 28);
+			if (pitch == highlight)
+				key = Blend(key, fColor, 0.62f);
+			else if (pitch == fHoverPitch)
+				key = ui_rgb(58, 58, 66);
+			SetHighColor(key);
+			FillRect(BRect(0, top + 1.f, kBlack, bottom - 1.f));
+			SetHighColor(Blend(key, ui_rgb(255, 255, 255), 0.28f));
+			StrokeLine(BPoint(0, top + 1.f), BPoint(kBlack, top + 1.f));
+		}
+		SetFontSize(10);
+		for (int pitch = fPitchHi; pitch >= fPitchLo; pitch--) {
+			bool named = (pitch % 12) == 0 || pitch == highlight;
+			if (!named && !PitchOccupied(pitch))
+				continue;
+			float top = PitchTop(pitch, rowH);
+			if (PitchOccupied(pitch) && pitch != highlight) {
+				float mark = IsNatural(pitch) ? kGutter - 5.f : kBlack - 4.f;
+				float right = IsNatural(pitch) ? kGutter - 1.f : kBlack;
+				SetHighColor(fColor);
+				FillRect(BRect(mark, top + 2.f, right, top + rowH - 2.f));
+			}
+			if (!named)
+				continue;
 			char label[16];
 			snprintf(label, sizeof(label), "%s%d", NoteName(pitch),
 				pitch / 12 - 1);
-			DrawString(label, BPoint(6, top + rowH - 4));
+			bool black = !IsNatural(pitch);
+			SetHighColor(black && pitch == highlight
+				? ui_rgb(255, 255, 255)
+				: ui_rgb(32, 30, 28));
+			float x = black && pitch == highlight ? 4.f : kBlack + 4.f;
+			DrawString(label, BPoint(x, top + rowH - 4.f));
 		}
 
+		SetFontSize(11);
 		SetHighColor(ui_rgb(22, 24, 28));
 		FillRect(BRect(0, 0, bounds.right, kRuler - 1));
 		float span = fBeat1 - fBeat0;
@@ -730,8 +881,21 @@ public:
 	}
 
 private:
-	static constexpr float kGutter = 52.f;
+	static constexpr float kGutter = 78.f;
+	static constexpr float kBlack = 46.f;
 	static constexpr float kRuler = 22.f;
+
+	static rgb_color Blend(rgb_color a, rgb_color b, float t)
+	{
+		if (t < 0.f)
+			t = 0.f;
+		if (t > 1.f)
+			t = 1.f;
+		a.red = (uint8)(a.red + (b.red - a.red) * t);
+		a.green = (uint8)(a.green + (b.green - a.green) * t);
+		a.blue = (uint8)(a.blue + (b.blue - a.blue) * t);
+		return a;
+	}
 
 	static bool IsNatural(int pitch)
 	{
@@ -795,6 +959,74 @@ private:
 		return BRect(left + 1.f, top + 2.f, right - 2.f, top + rowH - 2.f);
 	}
 
+	int HighlightPitch() const
+	{
+		if (fSelected >= 0 && fSelected < (int)fNotes.size())
+			return fNotes[fSelected].pitch;
+		return fKeyPitch;
+	}
+
+	bool PitchOccupied(int pitch) const
+	{
+		for (size_t i = 0; i < fNotes.size(); i++) {
+			if (fNotes[i].pitch == pitch)
+				return true;
+		}
+		return false;
+	}
+
+	bool SecondaryClick() const
+	{
+		if (Window() == NULL)
+			return false;
+		BMessage* message = Window()->CurrentMessage();
+		if (message == NULL)
+			return false;
+		int32 buttons = 0;
+		if (message->FindInt32("buttons", &buttons) != B_OK)
+			return false;
+		return (buttons & B_SECONDARY_MOUSE_BUTTON) != 0;
+	}
+
+	void SendAdd(const MidiNote& note)
+	{
+		BMessage message(kMsgAddNote);
+		message.AddInt32("track", note.track);
+		message.AddInt32("pitch", note.pitch);
+		message.AddFloat("start", note.startBeat);
+		message.AddFloat("length", note.lengthBeats);
+		message.AddInt32("velocity", note.velocity);
+		fTarget.SendMessage(&message);
+	}
+
+	void ShowNoteMenu(BPoint where)
+	{
+		BPopUpMenu menu("notes", false, false);
+		BMenuItem* cut = new BMenuItem("Cut", NULL, 'X', B_COMMAND_KEY);
+		BMenuItem* copy = new BMenuItem("Copy", NULL, 'C', B_COMMAND_KEY);
+		BMenuItem* paste = new BMenuItem("Paste", NULL, 'V', B_COMMAND_KEY);
+		BMenuItem* remove = new BMenuItem("Delete", NULL);
+		bool selected = fSelected >= 0 && fSelected < (int)fNotes.size();
+		cut->SetEnabled(selected);
+		copy->SetEnabled(selected);
+		paste->SetEnabled(fHasClipboard);
+		remove->SetEnabled(selected);
+		menu.AddItem(cut);
+		menu.AddItem(copy);
+		menu.AddItem(paste);
+		menu.AddSeparatorItem();
+		menu.AddItem(remove);
+		BMenuItem* chosen = menu.Go(ConvertToScreen(where));
+		if (chosen == cut)
+			CutSelected();
+		else if (chosen == copy)
+			CopySelected();
+		else if (chosen == paste)
+			PasteNotes();
+		else if (chosen == remove)
+			DeleteSelected();
+	}
+
 	BMessenger				fTarget;
 	int						fTrack;
 	rgb_color				fColor;
@@ -805,6 +1037,12 @@ private:
 	int						fPitchHi;
 	std::vector<MidiNote>	fNotes;
 	int						fSelected;
+	int						fKeyPitch;
+	int						fHoverPitch;
+	float					fCursorBeat;
+	bool					fCursorSet;
+	MidiNote				fClipboard;
+	bool					fHasClipboard;
 };
 
 
@@ -1424,12 +1662,28 @@ public:
 
 	void DispatchMessage(BMessage* message, BHandler* handler)
 	{
-		if (message->what == B_KEY_DOWN) {
+		if (message->what == B_KEY_DOWN && fRoll != NULL) {
+			int32 modifiers = 0;
+			message->FindInt32("modifiers", &modifiers);
 			const char* bytes = message->FindString("bytes");
-			if (bytes != NULL
+			if (bytes != NULL && (modifiers & B_COMMAND_KEY) != 0) {
+				char key = bytes[0];
+				if (key == 'x' || key == 'X') {
+					fRoll->CutSelected();
+					return;
+				}
+				if (key == 'c' || key == 'C') {
+					fRoll->CopySelected();
+					return;
+				}
+				if (key == 'v' || key == 'V') {
+					fRoll->PasteNotes();
+					return;
+				}
+			}
+			if (bytes != NULL && (modifiers & B_COMMAND_KEY) == 0
 				&& (bytes[0] == B_DELETE || bytes[0] == B_BACKSPACE)) {
-				if (fRoll != NULL)
-					fRoll->DeleteSelected();
+				fRoll->DeleteSelected();
 				return;
 			}
 		}

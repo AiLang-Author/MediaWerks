@@ -68,7 +68,9 @@ public:
 	virtual	void				PaintClip(int track, float beat);
 			void				CopySelection();
 			void				CutSelection();
-			void				PasteClipboard();
+			// beat < 0 pastes at the playhead. A right-click passes the
+			// clicked beat so the clip lands there.
+			void				PasteClipboard(float beat = -1.f);
 			void				AdjustRegionGain(const char* action);
 
 private:
