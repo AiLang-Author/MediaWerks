@@ -310,10 +310,12 @@ MainWindow::MainWindow()
 	fMixerOpen(true),
 	fMixerDetached(false),
 	fPlaying(false),
+	fShowTips(true),
 	fRunner(NULL),
 	fPluginRunner(NULL),
 	fMenu(NULL),
 	fMixerItem(NULL),
+	fTipsItem(NULL),
 	fTransport(NULL),
 	fTracks(NULL),
 	fArrange(NULL),
@@ -339,7 +341,10 @@ MainWindow::MainWindow()
 	fOptionsDialog(NULL),
 	fMidiDialog(NULL),
 	fConnectionDialog(NULL),
-	fHasClipboard(false)
+	fHasClipboard(false),
+	fPunchOn(false),
+	fPunchStart(0),
+	fPunchEnd(0)
 {
 	// BLooperList::AddLooper() already holds the lock for this thread.
 	// A second Lock() is nested, and BWindow::Run() only unlocks once, so
@@ -512,11 +517,242 @@ reload_marks(Song& song)
 	}
 }
 
+static float
+grid_at(const Song& song, int index)
+{
+	float bar = song.beatsPerBar > 0 ? (float)song.beatsPerBar : 4.f;
+	static const float kFine[] = {
+		1.f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f,
+		1.f / 3.f, 1.f / 6.f, 1.f / 12.f, 1.f / 24.f,
+		0.2f, 0.1f, 0.05f,
+		1.f / 7.f, 1.f / 14.f, 1.f / 28.f
+	};
+	const int count = (int)(sizeof(kFine) / sizeof(kFine[0]));
+	if (index <= 0)
+		return 0;
+	if (index == 1)
+		return bar;
+	int fine = index - 2;
+	if (fine < 0 || fine >= count)
+		return bar;
+	return kFine[fine];
+}
+
+static int
+grid_index(const Song& song)
+{
+	float bar = song.beatsPerBar > 0 ? (float)song.beatsPerBar : 4.f;
+	if (song.snapBeats <= 0.001f)
+		return 0;
+	if (fabsf(song.snapBeats - bar) < 0.01f)
+		return 1;
+	for (int i = 2; i < 18; i++) {
+		if (fabsf(song.snapBeats - grid_at(song, i)) < 0.01f)
+			return i;
+	}
+	return 1;
+}
+
+static int
+neighbor_clip(const Song& song, int index, bool next)
+{
+	if (index < 0 || index >= (int)song.clips.size())
+		return -1;
+	const Clip& clip = song.clips[(size_t)index];
+	float mine = clip.startBeat + clip.lengthBeats;
+	int best = -1;
+	float bestAt = 0;
+	for (int i = 0; i < (int)song.clips.size(); i++) {
+		if (i == index || song.clips[(size_t)i].track != clip.track)
+			continue;
+		const Clip& other = song.clips[(size_t)i];
+		float end = other.startBeat + other.lengthBeats;
+		if (next) {
+			if (other.startBeat < mine - 0.01f)
+				continue;
+			if (best < 0 || other.startBeat < bestAt) {
+				best = i;
+				bestAt = other.startBeat;
+			}
+		} else if (end <= clip.startBeat + 0.01f
+			&& (best < 0 || end > bestAt)) {
+			best = i;
+			bestAt = end;
+		}
+	}
+	return best;
+}
+
+static bool
+trim_clip_to(Song& song, int index, float start, float end)
+{
+	if (index < 0 || index >= (int)song.clips.size())
+		return false;
+	if (start > end) {
+		float swap = start;
+		start = end;
+		end = swap;
+	}
+	const Clip& clip = song.clips[(size_t)index];
+	float clipEnd = clip.startBeat + clip.lengthBeats;
+	if (clipEnd <= start + 0.001f || clip.startBeat >= end - 0.001f)
+		return false;
+	bool changed = false;
+	if (clip.startBeat < start - 0.001f)
+		changed = song.TrimStart(index, start) || changed;
+	clipEnd = song.clips[(size_t)index].startBeat
+		+ song.clips[(size_t)index].lengthBeats;
+	if (clipEnd > end + 0.001f)
+		changed = song.TrimEnd(index, end) || changed;
+	return changed;
+}
+
+void
+MainWindow::ToggleRecordArm()
+{
+	int index = fSong.selectedTrack;
+	if (index < 0 || index >= (int)fSong.tracks.size())
+		return;
+	Track& track = fSong.tracks[(size_t)index];
+	track.rec = !track.rec;
+	if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
+		track.rec = !track.rec;
+	InvalidateSong();
+}
+
+void
+MainWindow::SetEditRange(float start, float end)
+{
+	if (start > end) {
+		float swap = start;
+		start = end;
+		end = swap;
+	}
+	if (end - start < 0.01f)
+		return;
+	fSong.rangeOn = true;
+	fSong.rangeStart = start;
+	fSong.rangeEnd = end;
+	fprintf(stderr, "ui: range %.2f %.2f\n", start, end);
+	InvalidateArrange();
+}
+
+void
+MainWindow::ApplyPunch(double start, double end, int on)
+{
+	if (end < start) {
+		double swap = start;
+		start = end;
+		end = swap;
+	}
+	if (on && end - start < 0.05)
+		return;
+	if (!engine_set_punch(start, end, on))
+		return;
+	fPunchOn = on != 0;
+	if (on) {
+		fPunchStart = (float)start;
+		fPunchEnd = (float)end;
+	}
+}
+
+int
+MainWindow::FirstClipBetween(float start, float end, bool inside) const
+{
+	if (start > end) {
+		float swap = start;
+		start = end;
+		end = swap;
+	}
+	int track = fSong.selectedTrack;
+	for (int i = 0; i < (int)fSong.clips.size(); i++) {
+		const Clip& clip = fSong.clips[(size_t)i];
+		if (track >= 0 && clip.track != track)
+			continue;
+		float clipEnd = clip.startBeat + clip.lengthBeats;
+		bool hit = inside
+			? clip.startBeat >= start - 0.001f && clipEnd <= end + 0.001f
+			: clipEnd > start + 0.001f && clip.startBeat < end - 0.001f;
+		if (hit)
+			return i;
+	}
+	if (track < 0)
+		return -1;
+	for (int i = 0; i < (int)fSong.clips.size(); i++) {
+		const Clip& clip = fSong.clips[(size_t)i];
+		float clipEnd = clip.startBeat + clip.lengthBeats;
+		bool hit = inside
+			? clip.startBeat >= start - 0.001f && clipEnd <= end + 0.001f
+			: clipEnd > start + 0.001f && clip.startBeat < end - 0.001f;
+		if (hit)
+			return i;
+	}
+	return -1;
+}
+
+void
+MainWindow::MoveRangeEdge(bool startEdge, bool forward)
+{
+	if (!fSong.rangeOn)
+		return;
+	float edge = startEdge ? fSong.rangeStart : fSong.rangeEnd;
+	float next = fSong.RegionBoundary(fSong.selectedTrack, edge, forward);
+	if (next < 0)
+		return;
+	if (startEdge)
+		fSong.rangeStart = next;
+	else
+		fSong.rangeEnd = next;
+	fprintf(stderr, "ui: range %.2f %.2f\n", fSong.rangeStart, fSong.rangeEnd);
+	InvalidateArrange();
+}
+
+static bool
+edit_span(const Song& song, float* start, float* end)
+{
+	if (!song.rangeOn || start == NULL || end == NULL)
+		return false;
+	float a = song.rangeStart;
+	float b = song.rangeEnd;
+	if (a > b) {
+		float swap = a;
+		a = b;
+		b = swap;
+	}
+	if (b - a < 0.05f)
+		return false;
+	*start = a;
+	*end = b;
+	return true;
+}
+
+static const char*
+selected_track_name(const Song& song)
+{
+	if (song.selectedTrack < 0 || song.selectedTrack >= (int)song.tracks.size())
+		return NULL;
+	return song.tracks[(size_t)song.selectedTrack].name.String();
+}
+
 void
 MainWindow::HandleMenuAction(const char* action)
 {
 	if (action == NULL)
 		return;
+	if (strcmp(action, "toggle-session-options-editor") == 0) {
+		fprintf(stderr, "ui: properties\n");
+		PostMessage(kMsgProperties);
+		return;
+	}
+	if (strcmp(action, "toggle-tool-tips") == 0) {
+		fShowTips = !fShowTips;
+		if (fTipsItem != NULL)
+			fTipsItem->SetMarked(fShowTips);
+		if (fTransport != NULL)
+			fTransport->SetTipsEnabled(fShowTips);
+		fprintf(stderr, "ui: tool tips %s\n", fShowTips ? "on" : "off");
+		return;
+	}
 	if (strcmp(action, "OpenVideo") == 0) {
 		fprintf(stderr, "engine: video none\n");
 		BAlert* alert = new BAlert("Video", "This build has no video monitor.",
@@ -539,18 +775,33 @@ MainWindow::HandleMenuAction(const char* action)
 	}
 	if (strcmp(action, "TogglePunch") == 0 || strcmp(action, "TogglePunchIn") == 0
 		|| strcmp(action, "TogglePunchOut") == 0) {
-		static int punch = 0;
+		int on = 1;
 		if (strcmp(action, "TogglePunch") == 0)
-			punch = !punch;
-		else
-			punch = 1;
+			on = fPunchOn ? 0 : 1;
 		double start = 0;
 		double end = 4;
 		if (fSong.rangeOn) {
 			start = fSong.rangeStart;
 			end = fSong.rangeEnd;
+		} else if (fPunchEnd > fPunchStart + 0.05f) {
+			start = fPunchStart;
+			end = fPunchEnd;
 		}
-		engine_set_punch(start, end, punch);
+		ApplyPunch(start, end, on);
+		return;
+	}
+	if (strcmp(action, "set-punch-from-edit-range") == 0) {
+		if (!fSong.rangeOn)
+			return;
+		ApplyPunch(fSong.rangeStart, fSong.rangeEnd, 1);
+		return;
+	}
+	if (strcmp(action, "set-punch-from-region") == 0) {
+		int index = fSong.selectedClip;
+		if (index < 0 || index >= (int)fSong.clips.size())
+			return;
+		const Clip& clip = fSong.clips[(size_t)index];
+		ApplyPunch(clip.startBeat, clip.startBeat + clip.lengthBeats, 1);
 		return;
 	}
 	if (strcmp(action, "PlaySelection") == 0) {
@@ -568,6 +819,26 @@ MainWindow::HandleMenuAction(const char* action)
 			}
 		}
 		if (engine_play_range(start, end))
+			start_roll_runner(this, &fRunner, &fPlaying, fTransport, fSong);
+		return;
+	}
+	if (strcmp(action, "play-selected-regions") == 0) {
+		int index = fSong.selectedClip;
+		if (index < 0 || index >= (int)fSong.clips.size())
+			return;
+		const Clip& clip = fSong.clips[(size_t)index];
+		if (clip.lengthBeats < 0.05f)
+			return;
+		if (engine_play_range(clip.startBeat,
+			clip.startBeat + clip.lengthBeats))
+			start_roll_runner(this, &fRunner, &fPlaying, fTransport, fSong);
+		return;
+	}
+	if (strcmp(action, "Loop") == 0) {
+		if (!fSong.loop || fSong.loopEnd <= fSong.loopStart + 0.05f)
+			return;
+		ApplyLoop();
+		if (engine_play_range(fSong.loopStart, fSong.loopEnd))
 			start_roll_runner(this, &fRunner, &fPlaying, fTransport, fSong);
 		return;
 	}
@@ -661,7 +932,10 @@ MainWindow::HandleMenuAction(const char* action)
 		|| strcmp(action, "strip-region-silence") == 0
 		|| strcmp(action, "loudness-analyze-region") == 0
 		|| strcmp(action, "spectral-analyze-region") == 0
-		|| strcmp(action, "editor-analyze-loudness") == 0) {
+		|| strcmp(action, "editor-analyze-loudness") == 0
+		|| strcmp(action, "editor-analyze-spectrum") == 0
+		|| strcmp(action, "LoudnessAssistant") == 0
+		|| strcmp(action, "editor-loudness-assistant") == 0) {
 		if (fSong.selectedClip < 0
 			|| fSong.selectedClip >= (int)fSong.clips.size())
 			return;
@@ -670,9 +944,13 @@ MainWindow::HandleMenuAction(const char* action)
 			return;
 		if (strcmp(action, "loudness-analyze-region") == 0
 			|| strcmp(action, "spectral-analyze-region") == 0
-			|| strcmp(action, "editor-analyze-loudness") == 0) {
+			|| strcmp(action, "editor-analyze-loudness") == 0
+			|| strcmp(action, "editor-analyze-spectrum") == 0
+			|| strcmp(action, "LoudnessAssistant") == 0
+			|| strcmp(action, "editor-loudness-assistant") == 0) {
 			float lufs = 0;
 			float hz = 0;
+			fprintf(stderr, "ui: analyze %s\n", action);
 			engine_loudness(clip.regionId.String(), &lufs, &hz);
 			return;
 		}
@@ -826,19 +1104,11 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 	if (strcmp(action, "GotoEnd") == 0) {
-		float end = 0;
-		if (fSong.lengthBars > 0 && fSong.beatsPerBar > 0)
-			end = (float)fSong.lengthBars * (float)fSong.beatsPerBar;
-		if (engine_ok())
-			engine_goto_end();
-		float previous = fSong.playhead;
-		fSong.playhead = end;
-		if (fArrange != NULL) {
-			float head = end * fSong.beatWidth;
-			float viewW = fArrange->Bounds().Width();
-			SetScrollX(head - viewW + 64.f);
-		}
-		InvalidatePlayhead(previous, fSong.playhead);
+		GoToEnd();
+		return;
+	}
+	if (strcmp(action, "Forward") == 0) {
+		Seek(1);
 		return;
 	}
 	if (strcmp(action, "select-next-route") == 0) {
@@ -857,6 +1127,24 @@ MainWindow::HandleMenuAction(const char* action)
 		fSong.CycleSnap();
 		fprintf(stderr, "arrange: snap %.2f\n", fSong.snapBeats);
 		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "prev-grid-choice") == 0
+		|| strcmp(action, "next-grid-choice") == 0) {
+		int index = grid_index(fSong);
+		if (strcmp(action, "next-grid-choice") == 0) {
+			if (index < 17)
+				index++;
+		} else if (index > 0) {
+			index--;
+		}
+		fSong.snapBeats = grid_at(fSong, index);
+		fprintf(stderr, "arrange: snap %.2f\n", fSong.snapBeats);
+		InvalidateSong();
+		return;
+	}
+	if (strcmp(action, "Record") == 0) {
+		ToggleRecordArm();
 		return;
 	}
 	float grid = 0;
@@ -883,9 +1171,8 @@ MainWindow::HandleMenuAction(const char* action)
 			return;
 		Track& track = fSong.tracks[index];
 		if (strcmp(action, "track-record-enable-toggle") == 0) {
-			track.rec = !track.rec;
-			if (!engine_set_rec(track.name.String(), track.rec ? 1 : 0))
-				track.rec = !track.rec;
+			ToggleRecordArm();
+			return;
 		} else if (strcmp(action, "track-solo-toggle") == 0) {
 			track.solo = !track.solo;
 			if (!engine_set_solo(track.name.String(), track.solo ? 1 : 0))
@@ -1092,11 +1379,6 @@ MainWindow::HandleMenuAction(const char* action)
 		SetScrollX(head - fArrange->Bounds().Width() * 0.5f);
 		return;
 	}
-	if (strcmp(action, "Forward") == 0) {
-		float step = fSong.beatsPerBar > 0 ? (float)fSong.beatsPerBar : 4.f;
-		SetPlayhead(fSong.playhead + step);
-		return;
-	}
 	if (strcmp(action, "playhead-to-edit") == 0) {
 		SetPlayhead(fSong.cutBeat);
 		return;
@@ -1115,6 +1397,18 @@ MainWindow::HandleMenuAction(const char* action)
 	}
 	if (strcmp(action, "deselect-all") == 0) {
 		fSong.selectedClip = -1;
+		fprintf(stderr, "ui: select -1\n");
+		InvalidateArrange();
+		return;
+	}
+	if (strcmp(action, "invert-selection") == 0) {
+		if (fSong.selectedClip >= 0)
+			fSong.selectedClip = -1;
+		else if (!fSong.clips.empty()) {
+			fSong.selectedClip = 0;
+			fSong.selectedTrack = fSong.clips[0].track;
+		}
+		fprintf(stderr, "ui: select %d\n", fSong.selectedClip);
 		InvalidateArrange();
 		return;
 	}
@@ -1168,7 +1462,69 @@ MainWindow::HandleMenuAction(const char* action)
 			fSong.rangeStart = fSong.Snap(fSong.playhead);
 		fSong.rangeOn = true;
 		fSong.rangeEnd = fSong.Snap(fSong.playhead);
+		fprintf(stderr, "ui: range %.2f %.2f\n", fSong.rangeStart,
+			fSong.rangeEnd);
 		InvalidateArrange();
+		return;
+	}
+	if (strcmp(action, "select-loop-range") == 0) {
+		if (!fSong.loop)
+			return;
+		SetEditRange(fSong.loopStart, fSong.loopEnd);
+		return;
+	}
+	if (strcmp(action, "select-punch-range") == 0) {
+		SetEditRange(fPunchStart, fPunchEnd);
+		return;
+	}
+	if (strcmp(action, "select-from-regions") == 0
+		|| strcmp(action, "set-selection-from-region") == 0) {
+		int index = fSong.selectedClip;
+		if (index < 0 || index >= (int)fSong.clips.size())
+			return;
+		const Clip& clip = fSong.clips[(size_t)index];
+		SetEditRange(clip.startBeat, clip.startBeat + clip.lengthBeats);
+		return;
+	}
+	if (strcmp(action, "select-all-in-loop-range") == 0
+		|| strcmp(action, "select-all-in-punch-range") == 0
+		|| strcmp(action, "select-all-between-cursors") == 0
+		|| strcmp(action, "select-all-within-cursors") == 0) {
+		float start = 0;
+		float end = 0;
+		bool have = false;
+		if (strcmp(action, "select-all-in-loop-range") == 0 && fSong.loop) {
+			start = fSong.loopStart;
+			end = fSong.loopEnd;
+			have = true;
+		} else if (strcmp(action, "select-all-in-punch-range") == 0) {
+			start = fPunchStart;
+			end = fPunchEnd;
+			have = end > start + 0.01f;
+		} else if (fSong.rangeOn) {
+			start = fSong.rangeStart;
+			end = fSong.rangeEnd;
+			have = true;
+		}
+		if (!have)
+			return;
+		bool inside = strcmp(action, "select-all-within-cursors") == 0;
+		int hit = FirstClipBetween(start, end, inside);
+		if (hit < 0)
+			return;
+		fSong.selectedClip = hit;
+		fSong.selectedTrack = fSong.clips[(size_t)hit].track;
+		fprintf(stderr, "ui: select %d\n", hit);
+		InvalidateArrange();
+		return;
+	}
+	if (strcmp(action, "move-range-start-to-previous-region-boundary") == 0
+		|| strcmp(action, "move-range-start-to-next-region-boundary") == 0
+		|| strcmp(action, "move-range-end-to-previous-region-boundary") == 0
+		|| strcmp(action, "move-range-end-to-next-region-boundary") == 0) {
+		bool startEdge = strstr(action, "range-start") != NULL;
+		bool forward = strstr(action, "next") != NULL;
+		MoveRangeEdge(startEdge, forward);
 		return;
 	}
 	if (strcmp(action, "set-loop-from-edit-range") == 0 && fSong.rangeOn) {
@@ -1213,6 +1569,95 @@ MainWindow::HandleMenuAction(const char* action)
 		return;
 	}
 
+	const char* trackName = selected_track_name(fSong);
+	if (strcmp(action, "editor-consolidate") == 0
+		|| strcmp(action, "editor-consolidate-with-processing") == 0) {
+		float start = 0;
+		float end = 0;
+		int processing = strcmp(action, "editor-consolidate-with-processing") == 0;
+		EnginePlacement placed;
+		if (edit_span(fSong, &start, &end)
+			&& engine_bounce_range(trackName, start, end, processing, 1, &placed))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "insert-time") == 0 || strcmp(action, "remove-time") == 0) {
+		float start = 0;
+		float end = 0;
+		if (!edit_span(fSong, &start, &end)) {
+			fprintf(stderr, "engine: %s refused\n",
+				strcmp(action, "remove-time") == 0 ? "remove time" : "insert time");
+			return;
+		}
+		bool ok = strcmp(action, "remove-time") == 0
+			? engine_remove_time(trackName, start, end - start)
+			: engine_insert_time(trackName, start, end - start);
+		if (ok)
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "new-playlists-for-all-tracks") == 0
+		|| strcmp(action, "new-playlists-for-armed-tracks") == 0
+		|| strcmp(action, "new-playlists-for-selected-tracks") == 0
+		|| strcmp(action, "copy-playlists-for-all-tracks") == 0
+		|| strcmp(action, "copy-playlists-for-armed-tracks") == 0
+		|| strcmp(action, "copy-playlists-for-selected-tracks") == 0) {
+		int copy = strstr(action, "copy-") == action ? 1 : 0;
+		int which = 1;
+		const char* name = NULL;
+		if (strstr(action, "armed") != NULL)
+			which = 2;
+		else if (strstr(action, "selected") != NULL) {
+			which = 0;
+			name = trackName;
+		}
+		if (engine_playlist(name, copy, which))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "copy-paste-section") == 0
+		|| strcmp(action, "cut-paste-section") == 0
+		|| strcmp(action, "delete-section") == 0) {
+		float start = 0;
+		float end = 0;
+		if (!edit_span(fSong, &start, &end)) {
+			fprintf(stderr, "engine: section refused\n");
+			return;
+		}
+		int op = 0;
+		if (strcmp(action, "cut-paste-section") == 0)
+			op = 1;
+		else if (strcmp(action, "delete-section") == 0)
+			op = 2;
+		if (engine_section(start, end, fSong.playhead, op))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "PlayPreroll") == 0) {
+		if (engine_play_preroll(fSong.playhead))
+			fPlaying = true;
+		return;
+	}
+	if (strcmp(action, "play-from-edit-point-and-return") == 0) {
+		if (engine_roll_return(fSong.playhead, fSong.playhead))
+			fPlaying = true;
+		return;
+	}
+	if (strcmp(action, "solo-selection") == 0) {
+		float start = 0;
+		float end = 0;
+		edit_span(fSong, &start, &end);
+		if (engine_solo_selection(trackName, 1, start, end)) {
+			fPlaying = true;
+			ReloadKept();
+		}
+		return;
+	}
+	if (strcmp(action, "panic") == 0) {
+		engine_midi_panic();
+		return;
+	}
+
 	int index = fSong.selectedClip;
 	bool haveClip = index >= 0 && index < (int)fSong.clips.size();
 	if (!haveClip)
@@ -1227,6 +1672,46 @@ MainWindow::HandleMenuAction(const char* action)
 	if (strcmp(action, "trim-back") == 0) {
 		Song before = fSong;
 		if (fSong.TrimEnd(index, fSong.playhead))
+			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "trim-region-to-loop") == 0) {
+		if (!fSong.loop)
+			return;
+		Song before = fSong;
+		if (trim_clip_to(fSong, index, fSong.loopStart, fSong.loopEnd))
+			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "trim-region-to-punch") == 0) {
+		Song before = fSong;
+		if (trim_clip_to(fSong, index, fPunchStart, fPunchEnd))
+			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "trim-to-previous-region") == 0) {
+		int previous = neighbor_clip(fSong, index, false);
+		if (previous < 0)
+			return;
+		const Clip& other = fSong.clips[(size_t)previous];
+		Song before = fSong;
+		if (fSong.TrimStart(index, other.startBeat + other.lengthBeats))
+			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "trim-to-next-region") == 0) {
+		int next = neighbor_clip(fSong, index, true);
+		if (next < 0)
+			return;
+		Song before = fSong;
+		if (fSong.TrimEnd(index, fSong.clips[(size_t)next].startBeat))
+			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "snap-regions-to-grid") == 0) {
+		Song before = fSong;
+		float start = fSong.Snap(fSong.clips[(size_t)index].startBeat);
+		if (fSong.MoveClip(index, start))
 			ApplyEdit(before);
 		return;
 	}
@@ -1294,6 +1779,135 @@ MainWindow::HandleMenuAction(const char* action)
 		Song before = fSong;
 		if (fSong.DuplicateClip(index) >= 0)
 			ApplyEdit(before);
+		return;
+	}
+	if (strcmp(action, "bounce-regions-unprocessed") == 0
+		|| strcmp(action, "bounce-regions-processed") == 0) {
+		int processing = strcmp(action, "bounce-regions-processed") == 0;
+		EnginePlacement placed;
+		engine_bounce_region(fSong.clips[(size_t)index].regionId.String(),
+			processing, &placed);
+		return;
+	}
+	if (strcmp(action, "export-region") == 0) {
+		char path[512];
+		engine_export_region(fSong.clips[(size_t)index].regionId.String(),
+			path, (int)sizeof(path));
+		return;
+	}
+	if (strcmp(action, "uncombine-regions") == 0) {
+		if (engine_uncombine_region(fSong.clips[(size_t)index].regionId.String()))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "toggle-region-lock") == 0
+		|| strcmp(action, "toggle-opaque-region") == 0
+		|| strcmp(action, "set-region-sync-position") == 0
+		|| strcmp(action, "remove-region-sync") == 0
+		|| strcmp(action, "raise-region") == 0
+		|| strcmp(action, "lower-region") == 0
+		|| strcmp(action, "raise-region-to-top") == 0
+		|| strcmp(action, "lower-region-to-bottom") == 0
+		|| strcmp(action, "naturalize-region") == 0
+		|| strcmp(action, "reset-region-gain-envelopes") == 0) {
+		int op = 0;
+		if (strcmp(action, "toggle-opaque-region") == 0)
+			op = 1;
+		else if (strcmp(action, "set-region-sync-position") == 0)
+			op = 2;
+		else if (strcmp(action, "remove-region-sync") == 0)
+			op = 3;
+		else if (strcmp(action, "raise-region") == 0)
+			op = 4;
+		else if (strcmp(action, "lower-region") == 0)
+			op = 5;
+		else if (strcmp(action, "raise-region-to-top") == 0)
+			op = 6;
+		else if (strcmp(action, "lower-region-to-bottom") == 0)
+			op = 7;
+		else if (strcmp(action, "naturalize-region") == 0)
+			op = 8;
+		else if (strcmp(action, "reset-region-gain-envelopes") == 0)
+			op = 9;
+		if (engine_region_op(fSong.clips[(size_t)index].regionId.String(), op,
+			fSong.playhead))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "multi-duplicate-region") == 0
+		|| strcmp(action, "region-fill-track") == 0) {
+		int fill = strcmp(action, "region-fill-track") == 0;
+		if (engine_repeat_region(fSong.clips[(size_t)index].regionId.String(),
+			3, fill))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "sequence-regions") == 0) {
+		if (engine_sequence_track(trackName))
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "separate-from-loop") == 0
+		|| strcmp(action, "separate-from-punch") == 0
+		|| strcmp(action, "separate-under-region") == 0) {
+		float start = 0;
+		float end = 0;
+		if (strcmp(action, "separate-from-loop") == 0) {
+			if (!fSong.loop) {
+				fprintf(stderr, "engine: separate refused\n");
+				return;
+			}
+			start = fSong.loopStart;
+			end = fSong.loopEnd;
+			if (engine_separate_range(trackName, start, end))
+				ReloadKept();
+			return;
+		}
+		if (strcmp(action, "separate-from-punch") == 0) {
+			if (!fPunchOn) {
+				fprintf(stderr, "engine: separate refused\n");
+				return;
+			}
+			start = fPunchStart;
+			end = fPunchEnd;
+			if (engine_separate_range(trackName, start, end))
+				ReloadKept();
+			return;
+		}
+		const Clip& clip = fSong.clips[(size_t)index];
+		start = clip.startBeat;
+		end = clip.startBeat + clip.lengthBeats;
+		bool changed = false;
+		for (int i = 0; i < (int)fSong.tracks.size(); i++) {
+			if (i == clip.track || fSong.tracks[(size_t)i].midi
+				|| fSong.tracks[(size_t)i].bus)
+				continue;
+			if (engine_separate_range(fSong.tracks[(size_t)i].name.String(),
+				start, end))
+				changed = true;
+		}
+		if (changed)
+			ReloadKept();
+		return;
+	}
+	if (strcmp(action, "set-tempo-from-region") == 0) {
+		const Clip& clip = fSong.clips[(size_t)index];
+		if (engine_tempo_from_bar(clip.startBeat, clip.startBeat + clip.lengthBeats)) {
+			fSong.bpm = (float)engine_bpm();
+			ReloadRegionBeats();
+			InvalidateSong();
+		}
+		return;
+	}
+	if (strcmp(action, "set-tempo-from-edit-range") == 0) {
+		float start = 0;
+		float end = 0;
+		if (edit_span(fSong, &start, &end)
+			&& engine_tempo_from_bar(start, end)) {
+			fSong.bpm = (float)engine_bpm();
+			ReloadRegionBeats();
+			InvalidateSong();
+		}
 		return;
 	}
 	if (strcmp(action, "loop-region") == 0
@@ -2106,6 +2720,9 @@ MainWindow::BuildMenus()
 	}
 	view->AddItem(saved);
 	view->AddSeparatorItem();
+	fTipsItem = add_action(view, "Tool Tips", "toggle-tool-tips",
+		kMsgMenuAction);
+	fTipsItem->SetMarked(true);
 	fMixerItem = add_action(view, "Show Editor Mixer", "show-editor-mixer",
 		kMsgToggleMixer);
 	fMixerItem->SetMarked(true);
@@ -2377,6 +2994,26 @@ track_named(const Song& song, const char* name)
 	return -1;
 }
 
+// index is tracks.size() for the master strip. Arrange lanes stay below that.
+static Track*
+strip_named(Song& song, const char* name, int* index)
+{
+	int found = track_named(song, name);
+	if (found >= 0) {
+		if (index != NULL)
+			*index = found;
+		return &song.tracks[(size_t)found];
+	}
+	if (name != NULL && song.hasMaster && song.master.name == name) {
+		if (index != NULL)
+			*index = (int)song.tracks.size();
+		return &song.master;
+	}
+	if (index != NULL)
+		*index = -1;
+	return NULL;
+}
+
 void
 MainWindow::MessageReceived(BMessage* message)
 {
@@ -2407,6 +3044,19 @@ MainWindow::MessageReceived(BMessage* message)
 					fMixerWindow->PostMessage(kMsgMeters);
 				else
 					fMixer->PumpMeters();
+			}
+			{
+				// The pump is 40 ms. The corner only needs a fresh sample
+				// a few times a second.
+				static int loadTick = 0;
+				if (++loadTick >= 10 && fTransport != NULL) {
+					loadTick = 0;
+					float cpu = 0;
+					int latency = 0;
+					int xruns = 0;
+					if (engine_pipeline(&cpu, &latency, &xruns))
+						fTransport->SetPipeline(cpu, latency, xruns);
+				}
 			}
 			break;
 		case kMsgTick:
@@ -2787,17 +3437,19 @@ MainWindow::MessageReceived(BMessage* message)
 			const char* effect = message->FindString("effect");
 			int32 slot = 0;
 			message->FindInt32("slot", &slot);
-			int index = track_named(fSong, name);
-			if (index < 0 || slot < 0 || slot > 3)
+			int index = -1;
+			Track* held = strip_named(fSong, name, &index);
+			if (held == NULL || slot < 0 || slot > 3)
 				break;
-			Track& track = fSong.tracks[(size_t)index];
+			Track& track = *held;
 			if (effect == NULL)
 				effect = "";
 			track.insert[slot] = effect;
 			track.insertOn[slot] = true;
 			for (int knob = 0; knob < 3; knob++)
 				track.knob[slot][knob] = 0.5f;
-			fSong.selectedTrack = index;
+			if (index >= 0 && index < (int)fSong.tracks.size())
+				fSong.selectedTrack = index;
 			plugin_apply_chain(index, fSong);
 			NoteDirty();
 			InvalidateSong();
@@ -2816,10 +3468,11 @@ MainWindow::MessageReceived(BMessage* message)
 				if (text != NULL && text[0] != '\0')
 					pos = strtof(text, NULL);
 			}
-			int index = track_named(fSong, name);
-			if (index < 0 || slot < 0 || slot > 3 || knob < 0 || knob > 2)
+			int index = -1;
+			Track* held = strip_named(fSong, name, &index);
+			if (held == NULL || slot < 0 || slot > 3 || knob < 0 || knob > 2)
 				break;
-			Track& track = fSong.tracks[(size_t)index];
+			Track& track = *held;
 			if (track.insert[slot].Length() == 0)
 				break;
 			if (pos < 0.f)
@@ -2895,10 +3548,11 @@ MainWindow::MessageReceived(BMessage* message)
 			int32 on = 1;
 			message->FindInt32("slot", &slot);
 			message->FindInt32("on", &on);
-			int index = track_named(fSong, name);
-			if (index < 0 || slot < 0 || slot > 3)
+			int index = -1;
+			Track* held = strip_named(fSong, name, &index);
+			if (held == NULL || slot < 0 || slot > 3)
 				break;
-			Track& track = fSong.tracks[(size_t)index];
+			Track& track = *held;
 			if (track.insert[slot].Length() == 0)
 				break;
 			track.insertOn[slot] = on != 0;
@@ -3370,6 +4024,24 @@ MainWindow::IsPlaying() const
 }
 
 void
+MainWindow::Play()
+{
+	if (fPlaying)
+		return;
+	TogglePlay();
+	fprintf(stderr, "transport: play\n");
+}
+
+void
+MainWindow::Pause()
+{
+	if (!fPlaying)
+		return;
+	Stop();
+	fprintf(stderr, "transport: pause %.2f\n", fSong.playhead);
+}
+
+void
 MainWindow::TogglePlay()
 {
 	if (fPlaying) {
@@ -3421,6 +4093,34 @@ MainWindow::Rewind()
 	fSong.playhead = 0;
 	SetScrollX(0);
 	InvalidatePlayhead(previous, 0);
+	fprintf(stderr, "transport: start\n");
+}
+
+void
+MainWindow::Seek(int direction)
+{
+	Nudge(direction < 0 ? -1.f : 1.f);
+	fprintf(stderr, "transport: seek %d %.2f\n",
+		direction < 0 ? -1 : 1, fSong.playhead);
+}
+
+void
+MainWindow::GoToEnd()
+{
+	float end = 0;
+	if (fSong.lengthBars > 0 && fSong.beatsPerBar > 0)
+		end = (float)fSong.lengthBars * (float)fSong.beatsPerBar;
+	if (engine_ok())
+		engine_goto_end();
+	float previous = fSong.playhead;
+	fSong.playhead = end;
+	if (fArrange != NULL) {
+		float head = end * fSong.beatWidth;
+		float viewW = fArrange->Bounds().Width();
+		SetScrollX(head - viewW + 64.f);
+	}
+	InvalidatePlayhead(previous, fSong.playhead);
+	fprintf(stderr, "transport: end %.2f\n", end);
 }
 
 Drag&
@@ -3490,21 +4190,27 @@ MainWindow::EndDrag(BPoint screen)
 			}
 		}
 	} else if (drag.kind == kDragEffect && drag.moved && hit.slot >= 0
-		&& hit.track >= 0 && hit.track < (int)fSong.tracks.size()) {
-		PushUndo();
-		Track& track = fSong.tracks[hit.track];
-		if ((hit.area == kHitInspectorSend || hit.area == kHitMixerSend)
-			&& hit.slot < 2)
-			track.send[hit.slot] = drag.name;
-		else if ((hit.area == kHitInspectorInsert || hit.area == kHitMixerInsert)
-			&& hit.slot < 4) {
-			track.insert[hit.slot] = drag.name;
-			track.insertOn[hit.slot] = true;
-			for (int knob = 0; knob < 3; knob++)
-				track.knob[hit.slot][knob] = 0.5f;
+		&& hit.track >= 0) {
+		bool lane = hit.track < (int)fSong.tracks.size();
+		bool master = fSong.hasMaster
+			&& hit.track == (int)fSong.tracks.size()
+			&& hit.area == kHitMixerInsert;
+		if (lane || master) {
+			PushUndo();
+			Track& track = lane ? fSong.tracks[(size_t)hit.track] : fSong.master;
+			if (lane && (hit.area == kHitInspectorSend || hit.area == kHitMixerSend)
+				&& hit.slot < 2)
+				track.send[hit.slot] = drag.name;
+			else if ((hit.area == kHitInspectorInsert || hit.area == kHitMixerInsert)
+				&& hit.slot < 4) {
+				track.insert[hit.slot] = drag.name;
+				track.insertOn[hit.slot] = true;
+				for (int knob = 0; knob < 3; knob++)
+					track.knob[hit.slot][knob] = 0.5f;
+			}
+			NoteDirty();
+			plugin_apply_chain(hit.track, fSong);
 		}
-		NoteDirty();
-		plugin_apply_chain(hit.track, fSong);
 	} else if ((drag.kind == kDragClip || drag.kind == kDragTrimStart
 			|| drag.kind == kDragTrimEnd) && drag.moved) {
 		NoteDirty();
@@ -3784,8 +4490,7 @@ MainWindow::RemoveInsert(int index, int slot)
 		fMixer->NoteInsertRemoved(index, slot);
 	if (index >= 0 && index < (int)fSong.tracks.size())
 		fSong.selectedTrack = index;
-	if (sessionTrack)
-		plugin_apply_chain(index, fSong);
+	plugin_apply_chain(index, fSong);
 	NoteDirty();
 	InvalidateSong();
 }
@@ -3861,6 +4566,8 @@ MainWindow::ApplyHistory(const Song& state)
 	fSuspendUndo = false;
 	for (int i = 0; i < (int)fSong.tracks.size(); i++)
 		plugin_apply_chain(i, fSong);
+	if (fSong.hasMaster)
+		plugin_apply_chain((int)fSong.tracks.size(), fSong);
 	if (engine_set_timeline(fSong.bpm, fSong.beatsPerBar, fSong.beatUnit) == 2)
 		ReloadRegionBeats();
 	engine_sync_arrangement(fSong);
@@ -4086,8 +4793,20 @@ MainWindow::ClearArrangement()
 }
 
 void
-MainWindow::LoadArrangement()
+MainWindow::LoadArrangement(bool keep)
 {
+	float heldHead = fSong.playhead;
+	bool heldLoop = fSong.loop;
+	BString heldTrack;
+	BString heldClip;
+	if (keep) {
+		if (fSong.selectedTrack >= 0
+			&& fSong.selectedTrack < (int)fSong.tracks.size())
+			heldTrack = fSong.tracks[(size_t)fSong.selectedTrack].name;
+		if (fSong.selectedClip >= 0
+			&& fSong.selectedClip < (int)fSong.clips.size())
+			heldClip = fSong.clips[(size_t)fSong.selectedClip].regionId;
+	}
 	if (!engine_ok())
 		return;
 	char snap[128];
@@ -4102,16 +4821,20 @@ MainWindow::LoadArrangement()
 	}
 	int tracks = engine_track_count();
 
-	fUndo.clear();
-	fRedo.clear();
+	if (!keep) {
+		fUndo.clear();
+		fRedo.clear();
+	}
 	fSong.tracks.clear();
 	fSong.clips.clear();
 	fSong.sections.clear();
 	fSong.notes.clear();
 	fSong.autos.clear();
 	fSong.marks.clear();
-	fSong.playhead = 0;
-	fSong.loop = false;
+	if (!keep) {
+		fSong.playhead = 0;
+		fSong.loop = false;
+	}
 	fSong.selectedTrack = tracks > 0 ? 0 : -1;
 	fSong.selectedClip = -1;
 	fSong.bpm = (float)engine_bpm();
@@ -4247,6 +4970,22 @@ MainWindow::LoadArrangement()
 		fSong.master.mute = master.mute != 0;
 		fSong.master.solo = master.solo != 0;
 	}
+	EngineTrack masterChain;
+	if (engine_master_chain(&masterChain)) {
+		for (int slot = 0; slot < 4; slot++) {
+			if (masterChain.insert[slot][0] == '\0')
+				continue;
+			fSong.master.insert[slot] = masterChain.insert[slot];
+			fSong.master.insertOn[slot] = masterChain.insert_on[slot] != 0;
+			for (int knob = 0; knob < 3; knob++)
+				fSong.master.knob[slot][knob] = masterChain.knob[slot][knob];
+			fprintf(stderr, "ui: insert %s %d %s %.2f %s\n",
+				fSong.master.name.String(), slot,
+				fSong.master.insert[slot].String(),
+				fSong.master.knob[slot][0],
+				fSong.master.insertOn[slot] ? "on" : "bypassed");
+		}
+	}
 	fSong.LoadHardwareOutputs();
 	char wired[32];
 	engine_output_label(fSong.master.name.String(), wired, (int)sizeof(wired));
@@ -4283,11 +5022,40 @@ MainWindow::LoadArrangement()
 	}
 	reload_marks(fSong);
 	fSong.hasMaster = true;
-	MarkClean();
+	if (keep) {
+		fSong.playhead = heldHead;
+		fSong.loop = heldLoop;
+		if (heldTrack.Length() > 0) {
+			for (int i = 0; i < (int)fSong.tracks.size(); i++) {
+				if (fSong.tracks[(size_t)i].name == heldTrack) {
+					fSong.selectedTrack = i;
+					break;
+				}
+			}
+		}
+		if (heldClip.Length() > 0) {
+			for (int i = 0; i < (int)fSong.clips.size(); i++) {
+				if (fSong.clips[(size_t)i].regionId == heldClip) {
+					fSong.selectedClip = i;
+					fSong.selectedTrack = fSong.clips[(size_t)i].track;
+					break;
+				}
+			}
+		}
+		SyncDirty();
+	} else
+		MarkClean();
 	fprintf(stderr, "ui: notes %d autos %d\n",
 		(int)fSong.notes.size(), (int)fSong.autos.size());
 	fprintf(stderr, "ui: arrangement %d tracks %d clips height %.0f\n",
 		(int)fSong.tracks.size(), (int)fSong.clips.size(), fSong.trackHeight);
+}
+
+void
+MainWindow::ReloadKept()
+{
+	LoadArrangement(true);
+	InvalidateSong();
 }
 
 int

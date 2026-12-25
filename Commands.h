@@ -58,7 +58,9 @@ enum {
 	kMsgDeleteNote		= 'dlnt',
 	kMsgDialogClosed	= 'dcls',
 	// Unwired Ardour action. The "action" string is the Ardour action name.
-	kMsgMenuAction		= 'mact'
+	kMsgMenuAction		= 'mact',
+	// Show the toolbar tip after the cursor rests.
+	kMsgShowTip			= 'tipw'
 };
 
 #endif

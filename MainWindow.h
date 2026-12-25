@@ -37,8 +37,12 @@ public:
 	virtual	void				InvalidateMixer();
 	virtual	bool				IsPlaying() const;
 	virtual	void				TogglePlay();
+	virtual	void				Play();
+	virtual	void				Pause();
 	virtual	void				Stop();
 	virtual	void				Rewind();
+	virtual	void				Seek(int direction);
+	virtual	void				GoToEnd();
 	virtual	Drag&				GetDrag();
 	virtual	void				EndDrag(BPoint screen);
 	virtual	Hit					HitTest(BPoint screen) const;
@@ -72,6 +76,12 @@ private:
 
 			void				BuildMenus();
 			void				HandleMenuAction(const char* action);
+			void				ToggleRecordArm();
+			void				SetEditRange(float start, float end);
+			void				ApplyPunch(double start, double end, int on);
+			int					FirstClipBetween(float start, float end,
+									bool inside) const;
+			void				MoveRangeEdge(bool startEdge, bool forward);
 			void				Relayout();
 			void				SyncPaint();
 			void				AttachMixer();
@@ -98,7 +108,8 @@ private:
 			void				AddPlacedClip(int track, float beat,
 									const EnginePlacement& placed);
 			int					SelectedAudioTrack();
-			void				LoadArrangement();
+			void				LoadArrangement(bool keep = false);
+			void				ReloadKept();
 			void				InvalidatePlayhead(float fromBeat, float toBeat);
 			void				OpenSession(const char* name, const char* folder);
 			void				ShowOpenPanel();
@@ -112,11 +123,13 @@ private:
 			bool				fMixerOpen;
 			bool				fMixerDetached;
 			bool				fPlaying;
+			bool				fShowTips;
 			BMessageRunner*		fRunner;
 			BMessageRunner*		fPluginRunner;
 
 			BMenuBar*			fMenu;
 			BMenuItem*			fMixerItem;
+			BMenuItem*			fTipsItem;
 			TransportView*		fTransport;
 			TrackListView*		fTracks;
 			ArrangeView*		fArrange;
@@ -147,6 +160,9 @@ private:
 			BWindow*			fConnectionDialog;
 			bool				fHasClipboard;
 			Clip				fClipboard;
+			bool				fPunchOn;
+			float				fPunchStart;
+			float				fPunchEnd;
 };
 
 #endif

@@ -888,6 +888,8 @@ struct Voice {
 	Lv2Plug* lv2;
 	LadspaPlug* ladspa;
 	Vst3Plug* vst3;
+	// View of the processor in the graph. Not the preview instance.
+	Vst3Live* live;
 	bool nativeUi;
 	bool onRoute;
 	bool heard;
@@ -1442,6 +1444,10 @@ destroy_backend(Voice* voice)
 {
 	if (voice == NULL)
 		return;
+	if (voice->live != NULL) {
+		vst3_live_detach(voice->live);
+		voice->live = NULL;
+	}
 	if (voice->vst != NULL) {
 		vst_editor_close(voice->vst);
 		vst_close(voice->vst);
@@ -1471,7 +1477,14 @@ destroy_backend(Voice* voice)
 static void
 destroy_window(Voice* voice)
 {
-	if (voice == NULL || voice->window == None || gDisplay == NULL)
+	if (voice == NULL)
+		return;
+	// removed() while the parent window still exists.
+	if (voice->live != NULL) {
+		vst3_live_detach(voice->live);
+		voice->live = NULL;
+	}
+	if (voice->window == None || gDisplay == NULL)
 		return;
 	if (voice->format == kFormatLadspa)
 		XDestroyWindow(gDisplay, voice->window);
@@ -1920,15 +1933,25 @@ open_voice(const Effect* effect, const char* track, bool editor)
 		fprintf(stderr, "plugin: editor %s \"%s\" window %lu\n",
 			format_name(effect->format), voice->name,
 			(unsigned long)window);
-		if (voice->backend && voice->format == kFormatVst3
-			&& vst3_has_editor(voice->vst3)) {
+		if (voice->backend && voice->format == kFormatVst3) {
 			/* getSize() opens the plug-in's own X connection. Resizing
 			 * our window afterwards locks a display the shim no longer
-			 * owns. The plug-in sizes the window it created. */
+			 * owns. The plug-in sizes the window it created.
+			 * glBars stores the spectrum on the instance that process()
+			 * runs. The preview copy never receives the song, so its
+			 * bars stay idle. Attach the insert that is already on
+			 * the route when there is one. */
 			char parentId[32];
 			snprintf(parentId, sizeof(parentId), "%lu", (unsigned long)window);
 			setenv("MW_GL_PARENT", parentId, 1);
-			if (vst3_attach(voice->vst3, (unsigned long)window))
+			std::shared_ptr<ARDOUR::Plugin> heard
+				= engine_insert_plugin(voice->track, voice->name);
+			if (heard)
+				voice->live = vst3_live_attach(heard, (unsigned long)window);
+			if (voice->live != NULL)
+				voice->nativeUi = true;
+			else if (vst3_has_editor(voice->vst3)
+				&& vst3_attach(voice->vst3, (unsigned long)window))
 				voice->nativeUi = true;
 		}
 		if (voice->backend && voice->format == kFormatVst2
@@ -2365,12 +2388,33 @@ plugin_insert_params(const char* track, const char* name, float* out, int max)
 	return engine_insert_params(track, name, out, max);
 }
 
+static Track*
+chain_track(Song& song, int trackIndex)
+{
+	if (trackIndex >= 0 && trackIndex < (int)song.tracks.size())
+		return &song.tracks[(size_t)trackIndex];
+	if (song.hasMaster && trackIndex == (int)song.tracks.size())
+		return &song.master;
+	return NULL;
+}
+
+static const Track*
+chain_track(const Song& song, int trackIndex)
+{
+	if (trackIndex >= 0 && trackIndex < (int)song.tracks.size())
+		return &song.tracks[(size_t)trackIndex];
+	if (song.hasMaster && trackIndex == (int)song.tracks.size())
+		return &song.master;
+	return NULL;
+}
+
 void
 plugin_apply_chain(int trackIndex, Song& song)
 {
-	if (trackIndex < 0 || trackIndex >= (int)song.tracks.size())
+	Track* held = chain_track(song, trackIndex);
+	if (held == NULL)
 		return;
-	Track& track = song.tracks[trackIndex];
+	Track& track = *held;
 	EnginePlug plugs[4];
 	memset(plugs, 0, sizeof(plugs));
 	int count = 0;
@@ -2409,10 +2453,10 @@ plugin_apply_chain(int trackIndex, Song& song)
 void
 plugin_apply_bypass(int trackIndex, const Song& song)
 {
-	if (trackIndex < 0 || trackIndex >= (int)song.tracks.size())
+	const Track* held = chain_track(song, trackIndex);
+	if (held == NULL)
 		return;
-	const Track& track = song.tracks[trackIndex];
-	int heard = 0;
+	const Track& track = *held;
 	for (int slot = 0; slot < 4; slot++) {
 		const char* name = track.insert[slot].String();
 		if (name == NULL || name[0] == '\0')
@@ -2423,8 +2467,7 @@ plugin_apply_bypass(int trackIndex, const Song& song)
 		if (effect->instrument && !track.midi)
 			continue;
 		int on = track.chainOn && track.insertOn[slot];
-		engine_set_insert_enabled(track.name.String(), heard, on);
-		heard++;
+		engine_set_insert_enabled(track.name.String(), name, on);
 	}
 }
 

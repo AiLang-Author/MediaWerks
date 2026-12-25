@@ -1,7 +1,11 @@
 #ifndef ARDOUR_UI_ENGINE_H
 #define ARDOUR_UI_ENGINE_H
 
+#include <memory>
+
 // libardour. Playback uses ALSA pcm "default" (PipeWire). Dummy is the fallback.
+
+namespace ARDOUR { class Plugin; }
 
 void engine_prepare();
 bool engine_start(const char* session_dir, const char* snapshot);
@@ -34,6 +38,10 @@ bool engine_region_beats(const char* id, double* start, double* length,
 // False when the range is empty.
 bool engine_set_loop(int on, double start_beat, double end_beat);
 int engine_sample_rate();
+// DSP load is a percent. latency_us is the reported I/O delay when the
+// backend publishes one, otherwise the audio callback period. xruns is
+// the session count. False when the engine is not up.
+bool engine_pipeline(float* cpu, int* latency_us, int* xruns);
 
 // Plain copies of the audio tracks and playlist regions. Filled once
 // when the session is ready. Master is not an arrange lane.
@@ -88,6 +96,8 @@ struct EngineStrip {
 
 bool engine_strip(int index, EngineStrip* out);
 bool engine_master(EngineStrip* out);
+// Inserts already on the master bus. False when the session has no master.
+bool engine_master_chain(EngineTrack* out);
 
 // Gain and pan return the position the engine kept. Mute and solo return
 // false when the route will not take the change, so the button can stay put.
@@ -192,13 +202,17 @@ struct EnginePlug {
 // An empty list clears them. Each one is an Ardour plugin insert, so
 // Save writes it. A plug Ardour cannot instantiate is left off and logged.
 void engine_set_inserts(const char* track, const EnginePlug* plugs, int count);
-// index is the nth heard insert on the track, in chain order. enabled 0
-// deactivates that processor. The buffer then passes through.
-bool engine_set_insert_enabled(const char* track, int index, int enabled);
+// name is the insert that was actually added. enabled 0 deactivates that
+// processor. A name the engine skipped does not move the next insert.
+bool engine_set_insert_enabled(const char* track, const char* name, int enabled);
 // index is the nth input control, normalized 0..1. False when that
 // insert is not on the route.
 bool engine_set_insert_param(const char* track, const char* name, int index,
 	float norm);
+// The processor already on this route. Empty when that insert is not
+// loaded. Opening its editor does not remove it from the route.
+std::shared_ptr<ARDOUR::Plugin> engine_insert_plugin(const char* track,
+	const char* name);
 // Writes the first normalized input controls. 0 when the insert is absent.
 int engine_insert_params(const char* track, const char* name, float* out, int max);
 int engine_region_count();
@@ -234,6 +248,49 @@ bool engine_import_file(const char* path, const char* track, double beat,
 // missing or they are not on the same track.
 bool engine_combine_regions(const char* id_a, const char* id_b,
 	EnginePlacement* out);
+// Bounce one region to a new source. processing 0 reads the playlist.
+// processing 1 runs through the track outputs. The result stays off the
+// playlist. False when the region is missing.
+bool engine_bounce_region(const char* id, int processing, EnginePlacement* out);
+// Write the region's audio into the session export folder. A region that
+// already is its whole source is reported and not written again.
+bool engine_export_region(const char* id, char* path_out, int path_size);
+// Bounce a beat range on one audio track. replace 1 cuts that range and
+// puts a non-whole-file copy back (consolidate). processing 1 refuses
+// when the bounced channel count would not fit the track.
+bool engine_bounce_range(const char* track, double start_beat, double end_beat,
+	int processing, int replace, EnginePlacement* out);
+// Split a compound audio region back into the pieces it was made from.
+bool engine_uncombine_region(const char* id);
+// Shift later regions on that audio track. Markers and the tempo map stay.
+bool engine_insert_time(const char* track, double beat, double length);
+// Cut a span and close the gap on that audio track.
+bool engine_remove_time(const char* track, double beat, double length);
+// copy 0 makes an empty playlist, 1 copies the current one. which 0 is
+// the named track, 1 is every audio track, 2 is record-armed audio tracks.
+bool engine_playlist(const char* track, int copy, int which);
+// Set the session tempo so this span is one bar. The meter stays.
+bool engine_tempo_from_bar(double start_beat, double end_beat);
+// op 0 lock, 1 opaque, 2 sync at beat, 3 clear sync, 4 raise, 5 lower,
+// 6 top, 7 bottom, 8 move to the original position, 9 reset the envelope.
+bool engine_region_op(const char* id, int op, double beat);
+// times copies follow the region. fill 1 repeats until the session end,
+// and stops after 32 copies.
+bool engine_repeat_region(const char* id, int times, int fill);
+// Pack the track's regions so each one starts where the previous ends.
+bool engine_sequence_track(const char* track);
+// Split regions on that track where this beat range crosses them.
+bool engine_separate_range(const char* track, double start_beat, double end_beat);
+// op 0 copies the span to `to`, 1 moves it, 2 deletes it. Every playlist.
+bool engine_section(double start_beat, double end_beat, double to_beat, int op);
+// Locate back by the preroll and roll. The return sample is `beat`.
+bool engine_play_preroll(double beat);
+// Roll at start_beat and return to return_beat when that roll stops.
+bool engine_roll_return(double start_beat, double return_beat);
+// Solo that track and unsolo the others. roll 1 starts playback.
+bool engine_solo_selection(const char* track, int roll, double start_beat,
+	double end_beat);
+bool engine_midi_panic();
 
 // Adds count audio tracks, or buses when bus is set. position is
 // 0 first, 1 before relative, 2 after relative, and 3 at the end.
